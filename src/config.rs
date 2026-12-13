@@ -100,7 +100,7 @@ const fn default_tap_ms() -> u32 {
 }
 
 const fn default_switch_wait_ms() -> u64 {
-    60
+    120
 }
 
 const fn default_max_cycles() -> u32 {

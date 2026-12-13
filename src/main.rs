@@ -261,7 +261,11 @@ fn ensure_hud_state(
                     eprintln!("[cpit-hud] tap {} failed: {e}", cfg.cycle_key);
                     return;
                 }
-                thread::sleep(Duration::from_millis(cfg.switch_wait_ms));
+                // Wait for the tap duration PLUS post-release HUD render settle time
+                // so the next capture never reads the pre-switch frame and double-flips.
+                thread::sleep(Duration::from_millis(
+                    u64::from(cfg.tap_ms) + cfg.switch_wait_ms,
+                ));
             }
             None => {
                 eprintln!("[cpit-hud] HUD state unrecognized (menu/hidden?), skipping cycle");

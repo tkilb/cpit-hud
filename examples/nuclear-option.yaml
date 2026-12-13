@@ -39,7 +39,7 @@ min_score: 0.45
 cycle_key: key:KEY_V
 deploy_key: key:KEY_X
 tap_ms: 40
-switch_wait_ms: 60
+switch_wait_ms: 120
 max_cycles: 2
 
 states:
