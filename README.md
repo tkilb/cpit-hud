@@ -12,17 +12,17 @@ Zero continuous polling, zero game injection, and zero impact on CPit's hot path
 
 ## Build & Install
 
+Build the release binary into `~/bin/cpit-hud` and seed `~/.config/cpit-hud/` with sample configs (preserving any existing files):
+
 ```bash
-cargo build --release
-cp target/release/cpit-hud ~/bin/cpit-hud
+make install
 ```
 
 ## Quick Setup (Nuclear Option)
 
-1. Copy the example config:
+1. Install the binary and seed `~/.config/cpit-hud/nuclear-option.yaml`:
    ```bash
-   mkdir -p ~/.config/cpit-hud/templates
-   cp examples/nuclear-option.yaml ~/.config/cpit-hud/nuclear-option.yaml
+   make install
    ```
 2. Capture your two CM label templates while sitting on the runway (adjust `--region` if your resolution differs from `3840x1600`):
    ```bash
