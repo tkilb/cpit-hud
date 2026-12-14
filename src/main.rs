@@ -425,6 +425,7 @@ fn spawn_axis_hold_worker(
                 let outcome_str = match &outcome {
                     StepOutcome::Command { offset, .. } => format!("offset={offset:+.4}"),
                     StepOutcome::HoldLast => "HoldLast".to_string(),
+                    StepOutcome::Occluded => "Occluded".to_string(),
                     StepOutcome::Disarmed(reason) => format!("Disarmed({reason})"),
                 };
                 eprintln!(
@@ -444,6 +445,42 @@ fn spawn_axis_hold_worker(
                     }
                 }
                 StepOutcome::HoldLast => {}
+                StepOutcome::Occluded => {
+                    let _ = client.axis_offset(&cfg.axis, 0.0, 0);
+                    eprintln!(
+                        "[cpit-hud] axis_hold '{name}' paused (HUD occluded, axis zeroed); watching for recovery..."
+                    );
+                    let standby_period = Duration::from_millis(250);
+                    let mut recovered = false;
+                    while !worker_stop.load(Ordering::SeqCst) {
+                        thread::sleep(standby_period);
+                        if worker_stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let probe = capture_region(cfg.value_region).ok().and_then(|img| {
+                            glyphs
+                                .read_number_trimmed(
+                                    &img,
+                                    cfg.value_strip_prefix,
+                                    cfg.value_strip_suffix,
+                                )
+                                .value
+                        });
+                        if ctrl.try_arm(probe).is_ok() {
+                            eprintln!(
+                                "[cpit-hud] axis_hold '{name}' re-armed at {:?} -> holding {} on {}",
+                                probe, cfg.target, cfg.axis
+                            );
+                            last_tick = Instant::now();
+                            recovered = true;
+                            break;
+                        }
+                    }
+                    if !recovered {
+                        break;
+                    }
+                    continue;
+                }
                 StepOutcome::Disarmed(reason) => {
                     eprintln!("[cpit-hud] axis_hold '{name}' safety disarm: {reason}");
                     break;

@@ -250,6 +250,11 @@ pub struct AxisHoldConfig {
     /// Consecutive unreadable/glitch frames before safety auto-disarm.
     #[serde(default = "default_max_bad_frames")]
     pub max_bad_frames: u32,
+    /// When `true`, losing HUD readability (`max_bad_frames`) zeroes the axis and enters
+    /// low-rate standby, automatically re-arming once the HUD returns within `arm_min..=arm_max`
+    /// while the signal remains active. Ceiling disarms (`disarm_above`) still hard-disarm.
+    #[serde(default)]
+    pub rearm_on_occlusion: bool,
 }
 
 /// Action to run when a named CPit `signal:<name>` transitions.

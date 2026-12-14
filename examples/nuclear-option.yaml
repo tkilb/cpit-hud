@@ -91,4 +91,5 @@ signals:
 #     poll_hz: 20
 #     ttl_ms: 250                   # CPit deadman timeout
 #     max_value_jump: 25.0
-#     max_bad_frames: 3
+#     max_bad_frames: 12
+#     rearm_on_occlusion: true

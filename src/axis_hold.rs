@@ -16,6 +16,9 @@ pub enum StepOutcome {
     Command { offset: f32, ttl_ms: u32 },
     /// Single bad/glitch frame tolerated; hold off sending a reckless update (or hold last safe value).
     HoldLast,
+    /// HUD became unreadable (`max_bad_frames`) with `rearm_on_occlusion: true`; caller MUST zero
+    /// the axis and enter low-rate standby until `try_arm` succeeds again.
+    Occluded,
     /// Safety condition triggered (or failed to arm); caller MUST zero the axis (`offset = 0.0, ttl_ms = 0`) and stop.
     Disarmed(&'static str),
 }
@@ -95,6 +98,9 @@ impl AxisHoldController {
             self.bad_frames += 1;
             if self.bad_frames >= self.cfg.max_bad_frames {
                 self.disarm();
+                if self.cfg.rearm_on_occlusion {
+                    return StepOutcome::Occluded;
+                }
                 return StepOutcome::Disarmed("too many consecutive unreadable/glitch HUD frames");
             }
             return StepOutcome::HoldLast;
@@ -191,6 +197,7 @@ mod tests {
             ttl_ms: 250,
             max_value_jump: 25.0,
             max_bad_frames: 3,
+            rearm_on_occlusion: false,
         }
     }
 
@@ -304,5 +311,37 @@ mod tests {
             }
         }
         assert!(disarmed, "expected ceiling auto-disarm above 150m");
+    }
+
+    #[test]
+    fn rearm_on_occlusion_pauses_cleanly_while_ceiling_still_hard_disarms() {
+        let mut cfg = sample_cfg();
+        cfg.rearm_on_occlusion = true;
+        let mut ctrl = AxisHoldController::new(cfg);
+        ctrl.try_arm(Some(30.0)).unwrap();
+
+        assert_eq!(ctrl.step(None, None, 0.05), StepOutcome::HoldLast);
+        assert_eq!(ctrl.step(None, None, 0.05), StepOutcome::HoldLast);
+        assert_eq!(ctrl.step(None, None, 0.05), StepOutcome::Occluded);
+        assert!(!ctrl.is_armed());
+
+        // Re-arms cleanly once readable value returns in range.
+        assert!(ctrl.try_arm(Some(20.0)).is_ok());
+        assert!(ctrl.is_armed());
+
+        // Ceiling breach still hard-disarms even with rearm_on_occlusion=true.
+        let mut alt = 20.0;
+        let mut hard_disarmed = false;
+        while alt <= 160.0 {
+            alt += 20.0;
+            if matches!(
+                ctrl.step(Some(alt), Some(15.0), 0.05),
+                StepOutcome::Disarmed(_)
+            ) {
+                hard_disarmed = true;
+                break;
+            }
+        }
+        assert!(hard_disarmed, "expected ceiling hard-disarm");
     }
 }
