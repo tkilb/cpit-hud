@@ -204,6 +204,7 @@ mod tests {
             target: Some(10.0),
             alt_target: None,
             alt_target_signal: None,
+            disarm_signals: Vec::new(),
             arm_min: 2.0,
             arm_max: 100.0,
             disarm_above: Some(150.0),

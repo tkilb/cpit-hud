@@ -531,6 +531,7 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
 
     let mut hold_defs: BTreeMap<String, (String, AxisHoldConfig, Arc<GlyphSet>)> = BTreeMap::new();
     let mut alt_signal_to_primary: BTreeMap<String, String> = BTreeMap::new();
+    let mut disarm_signal_to_primaries: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (name, hold) in &cfg.axis_holds {
         let mask = hold.mask.unwrap_or(cfg.mask);
         let glyphs = Arc::new(GlyphSet::load_dir(
@@ -540,6 +541,12 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
         )?);
         if let Some(ref alt_sig) = hold.alt_target_signal {
             alt_signal_to_primary.insert(alt_sig.clone(), hold.signal.clone());
+        }
+        for disarm_sig in &hold.disarm_signals {
+            disarm_signal_to_primaries
+                .entry(disarm_sig.clone())
+                .or_default()
+                .push(hold.signal.clone());
         }
         hold_defs.insert(hold.signal.clone(), (name.clone(), hold.clone(), glyphs));
     }
@@ -655,6 +662,22 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
                         hold_cfg.target
                     };
                     eprintln!("[cpit-hud] axis_hold '{hold_name}' target -> {new_target:?}");
+                }
+            }
+
+            // 4. Optional external hard-disarm signals (e.g. stick breakout override).
+            if let Some(primaries) = disarm_signal_to_primaries.get(&name) {
+                for primary_sig in primaries {
+                    if let Some(mut running) = active_holds.remove(primary_sig) {
+                        let hold_name = hold_defs
+                            .get(primary_sig)
+                            .map(|(n, _, _)| n.as_str())
+                            .unwrap_or(primary_sig.as_str());
+                        running.stop_and_zero(&client);
+                        eprintln!(
+                            "[cpit-hud] axis_hold '{hold_name}' disconnected by override signal '{name}'"
+                        );
+                    }
                 }
             }
         }

@@ -217,6 +217,10 @@ pub struct AxisHoldConfig {
     /// Optional CPit `signal:<name>` whose rising edge toggles between `target` and `alt_target` while active.
     #[serde(default)]
     pub alt_target_signal: Option<String>,
+    /// Optional list of CPit `signal:<name>` names whose rising edge immediately hard-disarms
+    /// and zeroes this controller (e.g. stick breakout override).
+    #[serde(default)]
+    pub disarm_signals: Vec<String>,
     /// Minimum value allowed to arm when signal turns on.
     pub arm_min: f32,
     /// Maximum value allowed to arm when signal turns on.
