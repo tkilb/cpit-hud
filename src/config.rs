@@ -111,6 +111,121 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_min_glyph_score() -> f32 {
+    0.50
+}
+
+const fn default_flare_gain() -> f32 {
+    0.30
+}
+
+const fn default_max_neg_rate() -> f32 {
+    12.0
+}
+
+const fn default_max_pos_rate() -> f32 {
+    18.0
+}
+
+const fn default_kp() -> f32 {
+    0.012
+}
+
+const fn default_ki() -> f32 {
+    0.012
+}
+
+const fn default_min_output() -> f32 {
+    -0.15
+}
+
+const fn default_max_output() -> f32 {
+    0.25
+}
+
+const fn default_poll_hz() -> u32 {
+    20
+}
+
+const fn default_axis_ttl_ms() -> u32 {
+    250
+}
+
+const fn default_max_value_jump() -> f32 {
+    25.0
+}
+
+const fn default_max_bad_frames() -> u32 {
+    3
+}
+
+/// Generic closed-loop HUD numeric controller driving an additive CPit virtual axis offset.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AxisHoldConfig {
+    /// CPit `signal:<name>` that arms/runs this controller while active and disarms on off.
+    pub signal: String,
+    /// CPit virtual axis target (e.g. `joy_axis:ABS_Y`).
+    pub axis: String,
+    /// Invert output sign if positive axis values reduce the measured HUD value.
+    #[serde(default)]
+    pub invert: bool,
+    /// Primary HUD numeric region (e.g. integer altimeter).
+    pub value_region: Region,
+    /// Optional secondary HUD numeric region for direct rate-of-change readout (e.g. VSI in 0.1 m/s).
+    #[serde(default)]
+    pub rate_region: Option<Region>,
+    /// Optional color mask override (defaults to top-level `mask`).
+    #[serde(default)]
+    pub mask: Option<ColorMaskConfig>,
+    /// Directory containing glyph `.ppm` templates (`0.ppm`..`9.ppm`, optional `minus.ppm`, `plus.ppm`, `dot.ppm`).
+    pub glyphs_dir: PathBuf,
+    /// Minimum per-glyph IoU score (`0.0..=1.0`).
+    #[serde(default = "default_min_glyph_score")]
+    pub min_glyph_score: f32,
+    /// Desired target value (e.g. `10.0`).
+    pub target: f32,
+    /// Minimum value allowed to arm when signal turns on.
+    pub arm_min: f32,
+    /// Maximum value allowed to arm when signal turns on.
+    pub arm_max: f32,
+    /// Optional upper safety ceiling: auto-disarms if exceeded while active.
+    #[serde(default)]
+    pub disarm_above: Option<f32>,
+    /// Proportional flare gain (`target_rate = clamp((target - value) * flare_gain, -max_neg_rate, max_pos_rate)`).
+    #[serde(default = "default_flare_gain")]
+    pub flare_gain: f32,
+    /// Maximum negative rate magnitude (e.g. max descent speed in m/s, positive number).
+    #[serde(default = "default_max_neg_rate")]
+    pub max_neg_rate: f32,
+    /// Maximum positive rate magnitude (e.g. max climb recovery speed in m/s, positive number).
+    #[serde(default = "default_max_pos_rate")]
+    pub max_pos_rate: f32,
+    /// Inner rate-loop proportional gain (`output_units / rate_unit`).
+    #[serde(default = "default_kp")]
+    pub kp: f32,
+    /// Inner rate-loop integral gain (`output_units / (rate_unit * s)`).
+    #[serde(default = "default_ki")]
+    pub ki: f32,
+    /// Lower normalized axis output clamp (in `-1.0..=1.0`, before `invert`).
+    #[serde(default = "default_min_output")]
+    pub min_output: f32,
+    /// Upper normalized axis output clamp (in `-1.0..=1.0`, before `invert`).
+    #[serde(default = "default_max_output")]
+    pub max_output: f32,
+    /// Control loop poll frequency in Hz (`1..=60`).
+    #[serde(default = "default_poll_hz")]
+    pub poll_hz: u32,
+    /// Deadman TTL sent to CPit with every `axis_offset` update (ms, `50..=5000`).
+    #[serde(default = "default_axis_ttl_ms")]
+    pub ttl_ms: u32,
+    /// Single-frame value delta above which a reading is rejected as a HUD glitch/misread.
+    #[serde(default = "default_max_value_jump")]
+    pub max_value_jump: f32,
+    /// Consecutive unreadable/glitch frames before safety auto-disarm.
+    #[serde(default = "default_max_bad_frames")]
+    pub max_bad_frames: u32,
+}
+
 /// Action to run when a named CPit `signal:<name>` transitions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignalRule {
@@ -127,16 +242,18 @@ pub struct HudConfig {
     /// Optional CPit profile filter (only act when this profile is active).
     #[serde(default)]
     pub profile: Option<String>,
-    /// Screen region to capture with `grim`.
-    pub region: Region,
+    /// Screen region to capture with `grim` for discrete state-sync (optional when only `axis_holds` is used).
+    #[serde(default)]
+    pub region: Option<Region>,
     /// Color mask thresholds for separating HUD foreground from background.
     #[serde(default)]
     pub mask: ColorMaskConfig,
-    /// Minimum IoU similarity score (`0.0..=1.0`) required to recognize a state.
+    /// Minimum IoU similarity score (`0.0..=1.0`) required to recognize a discrete state.
     #[serde(default = "default_min_score")]
     pub min_score: f32,
     /// CPit target string to cycle/toggle the HUD mode (e.g. `key:KEY_V`).
-    pub cycle_key: String,
+    #[serde(default)]
+    pub cycle_key: Option<String>,
     /// Optional CPit target string to deploy/activate (e.g. `key:KEY_X`).
     #[serde(default)]
     pub deploy_key: Option<String>,
@@ -150,9 +267,14 @@ pub struct HudConfig {
     #[serde(default = "default_max_cycles")]
     pub max_cycles: u32,
     /// Map of `<state_name> -> <path to .ppm template>` (relative paths resolve from config file dir).
+    #[serde(default)]
     pub states: BTreeMap<String, PathBuf>,
     /// Map of `<cpit_signal_name> -> SignalRule`.
+    #[serde(default)]
     pub signals: BTreeMap<String, SignalRule>,
+    /// Optional map of `<controller_name> -> AxisHoldConfig` for closed-loop HUD numeric controllers.
+    #[serde(default)]
+    pub axis_holds: BTreeMap<String, AxisHoldConfig>,
 }
 
 impl HudConfig {
@@ -168,6 +290,20 @@ impl HudConfig {
                 *tpl_path = base_dir.join(&*tpl_path);
             }
         }
+        for hold in cfg.axis_holds.values_mut() {
+            if hold.glyphs_dir.is_relative() {
+                hold.glyphs_dir = base_dir.join(&hold.glyphs_dir);
+            }
+        }
+
+        if !cfg.signals.is_empty() {
+            if cfg.region.is_none() {
+                return Err("config has `signals` but no `region` is configured".into());
+            }
+            if cfg.cycle_key.is_none() {
+                return Err("config has `signals` but no `cycle_key` is configured".into());
+            }
+        }
 
         for (sig_name, rule) in &cfg.signals {
             if !cfg.states.contains_key(&rule.want_state) {
@@ -180,6 +316,44 @@ impl HudConfig {
                 return Err(format!(
                     "signal '{sig_name}' has deploy_on_hold=true but no deploy_key is configured"
                 ));
+            }
+        }
+
+        for (name, hold) in &cfg.axis_holds {
+            if hold.arm_min > hold.arm_max {
+                return Err(format!(
+                    "axis_holds.{name}: arm_min ({}) must be <= arm_max ({})",
+                    hold.arm_min, hold.arm_max
+                ));
+            }
+            if hold.min_output > hold.max_output
+                || !(-1.0..=1.0).contains(&hold.min_output)
+                || !(-1.0..=1.0).contains(&hold.max_output)
+            {
+                return Err(format!(
+                    "axis_holds.{name}: min_output..=max_output ({}..={}) must lie in -1.0..=1.0",
+                    hold.min_output, hold.max_output
+                ));
+            }
+            if hold.poll_hz == 0 || hold.poll_hz > 60 {
+                return Err(format!(
+                    "axis_holds.{name}: poll_hz must be in 1..=60, got {}",
+                    hold.poll_hz
+                ));
+            }
+            if hold.ttl_ms < 50 || hold.ttl_ms > 5_000 {
+                return Err(format!(
+                    "axis_holds.{name}: ttl_ms must be in 50..=5000, got {}",
+                    hold.ttl_ms
+                ));
+            }
+            if hold.max_neg_rate <= 0.0 || hold.max_pos_rate <= 0.0 {
+                return Err(format!(
+                    "axis_holds.{name}: max_neg_rate and max_pos_rate must be > 0"
+                ));
+            }
+            if hold.max_bad_frames == 0 {
+                return Err(format!("axis_holds.{name}: max_bad_frames must be >= 1"));
             }
         }
 

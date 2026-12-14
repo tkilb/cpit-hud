@@ -1,26 +1,33 @@
+mod axis_hold;
 mod config;
+mod digits;
 mod ipc;
 mod vision;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 
-use crate::config::{ColorMaskConfig, HudConfig, Region};
+use crate::axis_hold::{AxisHoldController, StepOutcome};
+use crate::config::{AxisHoldConfig, ColorMaskConfig, HudConfig, Region};
+use crate::digits::{extract_glyph_crops, glyph_filename, GlyphSet};
 use crate::ipc::{
     default_socket_path, read_frame, CpitClient, TelemetryEvent, TelemetrySnapshot,
     EXPECTED_PROTOCOL_VERSION,
 };
-use crate::vision::{capture_region, BinaryMask, TemplateMatcher};
+use crate::vision::{capture_region, BinaryMask, PpmImage, TemplateMatcher};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "cpit-hud",
     version,
-    about = "Lightweight Wayland/Hyprland HUD-state companion for CPit"
+    about = "Lightweight Wayland/Hyprland HUD-state and closed-loop axis companion for CPit"
 )]
 struct Cli {
     /// Override CPit Unix domain socket path (defaults to $XDG_RUNTIME_DIR/cpit.sock).
@@ -33,7 +40,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Connect to `cpit daemon`, watch configured `signal:` events, and sync HUD state via Tap/Hold.
+    /// Connect to `cpit daemon`, watch configured `signal:` events, and drive HUD state-sync and `axis_holds`.
     Run {
         /// Path to `cpit-hud` YAML config file.
         #[arg(short, long)]
@@ -53,7 +60,26 @@ enum Commands {
         delay_ms: u64,
     },
 
-    /// Capture once using `--config` and print match scores and latency without sending any keys.
+    /// Segment a captured numeric HUD `.ppm` into individual glyph templates (`0.ppm`..`9.ppm`, `minus.ppm`, `dot.ppm`).
+    ExtractGlyphs {
+        /// Input `.ppm` file captured from a numeric HUD region.
+        #[arg(short = 'i', long = "in")]
+        input: PathBuf,
+        /// Destination directory for individual glyph `.ppm` templates.
+        #[arg(short, long)]
+        out_dir: PathBuf,
+        /// Exact characters shown left-to-right in the capture (e.g. `045` or `-12.4`).
+        #[arg(short, long, allow_hyphen_values = true)]
+        labels: String,
+        /// Minimum green channel intensity (`0..=255`).
+        #[arg(long, default_value_t = 120)]
+        min_green: u8,
+        /// Minimum green dominance over red and blue (`0..=255`).
+        #[arg(long, default_value_t = 35)]
+        green_dominance: u8,
+    },
+
+    /// Capture once using `--config` and print match scores / parsed numbers without sending any IPC commands.
     Test {
         /// Path to `cpit-hud` YAML config file.
         #[arg(short, long)]
@@ -75,6 +101,21 @@ fn main() -> ExitCode {
             out,
             delay_ms,
         } => cmd_capture(&region, &out, delay_ms),
+        Commands::ExtractGlyphs {
+            input,
+            out_dir,
+            labels,
+            min_green,
+            green_dominance,
+        } => cmd_extract_glyphs(
+            &input,
+            &out_dir,
+            &labels,
+            ColorMaskConfig {
+                min_green,
+                green_dominance,
+            },
+        ),
         Commands::Test { config, delay_ms } => cmd_test(&config, delay_ms),
     };
 
@@ -110,50 +151,243 @@ fn cmd_capture(region_str: &str, out: &Path, delay_ms: u64) -> Result<(), String
     Ok(())
 }
 
-fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
-    let cfg = HudConfig::load(config_path)?;
-    let matcher = TemplateMatcher::load(cfg.mask, cfg.min_score, &cfg.states)?;
-
-    if delay_ms > 0 {
-        eprintln!(
-            "[cpit-hud] testing {} in {delay_ms} ms...",
-            cfg.region.grim_geometry()
+fn cmd_extract_glyphs(
+    input: &Path,
+    out_dir: &Path,
+    labels: &str,
+    mask_cfg: ColorMaskConfig,
+) -> Result<(), String> {
+    let img = PpmImage::load(input)?;
+    let crops = extract_glyph_crops(&img, &mask_cfg);
+    let chars: Vec<char> = labels.chars().collect();
+    if crops.len() != chars.len() {
+        return Err(format!(
+            "segmented {} glyph(s) from '{}', but --labels '{}' has {} character(s)",
+            crops.len(),
+            input.display(),
+            labels,
+            chars.len()
+        ));
+    }
+    for (ch, crop) in chars.into_iter().zip(crops) {
+        let filename = glyph_filename(ch)?;
+        let dst = out_dir.join(filename);
+        crop.save(&dst)
+            .map_err(|e| format!("failed to save '{}': {e}", dst.display()))?;
+        println!(
+            "Saved glyph '{ch}' ({}x{}) -> {}",
+            crop.width,
+            crop.height,
+            dst.display()
         );
-        thread::sleep(Duration::from_millis(delay_ms));
-    }
-
-    let t0 = Instant::now();
-    let img = capture_region(cfg.region)?;
-    let capture_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-    let t1 = Instant::now();
-    let result = matcher.classify(&img);
-    let match_ms = t1.elapsed().as_secs_f64() * 1000.0;
-
-    println!(
-        "Capture: {:.2} ms | Match: {:.2} ms | Region: {}",
-        capture_ms,
-        match_ms,
-        cfg.region.grim_geometry()
-    );
-    for (name, score) in &result.scores {
-        println!("  - {name}: IoU = {score:.3}");
-    }
-    match result.best {
-        Some((name, score)) => println!("Detected state: {name} ({score:.3})"),
-        None => println!(
-            "Detected state: (none above min_score {:.2})",
-            cfg.min_score
-        ),
     }
     Ok(())
 }
 
+fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
+    let cfg = HudConfig::load(config_path)?;
+
+    let matcher = if !cfg.states.is_empty() {
+        Some(TemplateMatcher::load(cfg.mask, cfg.min_score, &cfg.states)?)
+    } else {
+        None
+    };
+
+    let mut hold_glyphs = BTreeMap::new();
+    for (name, hold) in &cfg.axis_holds {
+        let mask = hold.mask.unwrap_or(cfg.mask);
+        let glyphs = GlyphSet::load_dir(&hold.glyphs_dir, mask, hold.min_glyph_score)?;
+        hold_glyphs.insert(name.clone(), glyphs);
+    }
+
+    if delay_ms > 0 {
+        eprintln!("[cpit-hud] testing in {delay_ms} ms...");
+        thread::sleep(Duration::from_millis(delay_ms));
+    }
+
+    if let (Some(region), Some(matcher)) = (cfg.region, matcher.as_ref()) {
+        let t0 = Instant::now();
+        let img = capture_region(region)?;
+        let capture_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let result = matcher.classify(&img);
+        let match_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "[state_sync] Capture: {:.2} ms | Match: {:.2} ms | Region: {}",
+            capture_ms,
+            match_ms,
+            region.grim_geometry()
+        );
+        for (name, score) in &result.scores {
+            println!("  - {name}: IoU = {score:.3}");
+        }
+        match result.best {
+            Some((name, score)) => println!("  Detected state: {name} ({score:.3})"),
+            None => println!(
+                "  Detected state: (none above min_score {:.2})",
+                cfg.min_score
+            ),
+        }
+    }
+
+    for (name, hold) in &cfg.axis_holds {
+        let glyphs = &hold_glyphs[name];
+        let t0 = Instant::now();
+        let val_img = capture_region(hold.value_region)?;
+        let cap_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let val_read = glyphs.read_number(&val_img);
+        let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "[axis_hold:{name}] value Capture: {:.2} ms | Parse: {:.2} ms | Region: {} | text='{}' -> {:?}",
+            cap_ms,
+            parse_ms,
+            hold.value_region.grim_geometry(),
+            val_read.text,
+            val_read.value
+        );
+        for (ch, score) in &val_read.glyphs {
+            println!("  - '{ch}': IoU = {score:.3}");
+        }
+
+        if let Some(rate_region) = hold.rate_region {
+            let t2 = Instant::now();
+            let rate_img = capture_region(rate_region)?;
+            let r_cap_ms = t2.elapsed().as_secs_f64() * 1000.0;
+            let rate_read = glyphs.read_number(&rate_img);
+            println!(
+                "[axis_hold:{name}] rate  Capture: {:.2} ms | Region: {} | text='{}' -> {:?}",
+                r_cap_ms,
+                rate_region.grim_geometry(),
+                rate_read.text,
+                rate_read.value
+            );
+        }
+    }
+
+    Ok(())
+}
+
+struct RunningAxisHold {
+    stop_flag: Arc<AtomicBool>,
+    axis: String,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl RunningAxisHold {
+    fn stop_and_zero(&mut self, client: &CpitClient) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        let _ = client.axis_offset(&self.axis, 0.0, 0);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn spawn_axis_hold_worker(
+    name: String,
+    socket_path: PathBuf,
+    cfg: AxisHoldConfig,
+    glyphs: Arc<GlyphSet>,
+) -> RunningAxisHold {
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop_flag);
+    let axis = cfg.axis.clone();
+
+    let handle = thread::spawn(move || {
+        let client = CpitClient::new(&socket_path);
+        let mut ctrl = AxisHoldController::new(cfg.clone());
+
+        // Initial arming check against value_region.
+        let init_val = capture_region(cfg.value_region)
+            .ok()
+            .and_then(|img| glyphs.read_number(&img).value);
+        if let Err(reason) = ctrl.try_arm(init_val) {
+            eprintln!(
+                "[cpit-hud] axis_hold '{name}' refused to arm (value={init_val:?}): {reason}"
+            );
+            return;
+        }
+        eprintln!(
+            "[cpit-hud] axis_hold '{name}' armed at {:?} -> holding {} on {}",
+            init_val, cfg.target, cfg.axis
+        );
+
+        let period = Duration::from_secs_f64(1.0 / f64::from(cfg.poll_hz));
+        let mut last_tick = Instant::now();
+
+        while !worker_stop.load(Ordering::SeqCst) {
+            let loop_start = Instant::now();
+            let dt_s = last_tick.elapsed().as_secs_f32().max(1e-3);
+            last_tick = loop_start;
+
+            let value = capture_region(cfg.value_region)
+                .ok()
+                .and_then(|img| glyphs.read_number(&img).value);
+            let direct_rate = cfg.rate_region.and_then(|r| {
+                capture_region(r)
+                    .ok()
+                    .and_then(|img| glyphs.read_number(&img).value)
+            });
+
+            if worker_stop.load(Ordering::SeqCst) {
+                break;
+            }
+
+            match ctrl.step(value, direct_rate, dt_s) {
+                StepOutcome::Command { offset, ttl_ms } => {
+                    if let Err(e) = client.axis_offset(&cfg.axis, offset, ttl_ms) {
+                        eprintln!("[cpit-hud] axis_hold '{name}' IPC error: {e}");
+                        break;
+                    }
+                }
+                StepOutcome::HoldLast => {}
+                StepOutcome::Disarmed(reason) => {
+                    eprintln!("[cpit-hud] axis_hold '{name}' safety disarm: {reason}");
+                    break;
+                }
+            }
+
+            if let Some(rem) = period.checked_sub(loop_start.elapsed()) {
+                thread::sleep(rem);
+            }
+        }
+
+        let _ = client.axis_offset(&cfg.axis, 0.0, 0);
+        eprintln!("[cpit-hud] axis_hold '{name}' disarmed (axis zeroed).");
+    });
+
+    RunningAxisHold {
+        stop_flag,
+        axis,
+        handle: Some(handle),
+    }
+}
+
 fn cmd_run(socket_path: &Path, config_path: &Path) -> Result<(), String> {
     let cfg = HudConfig::load(config_path)?;
-    let matcher = TemplateMatcher::load(cfg.mask, cfg.min_score, &cfg.states)?;
-    let client = CpitClient::new(socket_path);
+    let matcher = if !cfg.signals.is_empty() {
+        Some(TemplateMatcher::load(cfg.mask, cfg.min_score, &cfg.states)?)
+    } else {
+        None
+    };
 
+    let mut hold_defs: BTreeMap<String, (String, AxisHoldConfig, Arc<GlyphSet>)> = BTreeMap::new();
+    for (name, hold) in &cfg.axis_holds {
+        let mask = hold.mask.unwrap_or(cfg.mask);
+        let glyphs = Arc::new(GlyphSet::load_dir(
+            &hold.glyphs_dir,
+            mask,
+            hold.min_glyph_score,
+        )?);
+        hold_defs.insert(hold.signal.clone(), (name.clone(), hold.clone(), glyphs));
+    }
+
+    let client = CpitClient::new(socket_path);
     let (proto_ver, cpit_ver) = client.hello()?;
     if proto_ver != EXPECTED_PROTOCOL_VERSION {
         return Err(format!(
@@ -161,8 +395,9 @@ fn cmd_run(socket_path: &Path, config_path: &Path) -> Result<(), String> {
         ));
     }
     eprintln!(
-        "[cpit-hud] connected to cpit v{cpit_ver} (protocol v{proto_ver}), watching {} signal(s)",
-        cfg.signals.len()
+        "[cpit-hud] connected to cpit v{cpit_ver} (protocol v{proto_ver}), watching {} state signal(s) and {} axis_hold(s)",
+        cfg.signals.len(),
+        hold_defs.len()
     );
 
     let mut stream = client
@@ -170,6 +405,7 @@ fn cmd_run(socket_path: &Path, config_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("failed to subscribe to cpit watch: {e}"))?;
 
     let mut deploy_held_by: Option<String> = None;
+    let mut active_holds: BTreeMap<String, RunningAxisHold> = BTreeMap::new();
 
     loop {
         let snap: TelemetrySnapshot = match read_frame(&mut stream) {
@@ -178,16 +414,27 @@ fn cmd_run(socket_path: &Path, config_path: &Path) -> Result<(), String> {
                 if e.kind() == std::io::ErrorKind::UnexpectedEof
                     || e.kind() == std::io::ErrorKind::ConnectionReset =>
             {
+                for mut h in active_holds.into_values() {
+                    h.stop_and_zero(&client);
+                }
                 eprintln!("[cpit-hud] cpit daemon disconnected, exiting.");
                 return Ok(());
             }
-            Err(e) => return Err(format!("watch stream error: {e}")),
+            Err(e) => {
+                for mut h in active_holds.into_values() {
+                    h.stop_and_zero(&client);
+                }
+                return Err(format!("watch stream error: {e}"));
+            }
         };
 
-        // If configured for a specific profile, ignore signals when another profile is active.
+        // If configured for a specific profile, ignore signals and disarm active holds when another profile is active.
         if let Some(ref want_profile) = cfg.profile {
             if snap.profile != *want_profile {
                 deploy_held_by = None;
+                for (_, mut h) in std::mem::take(&mut active_holds) {
+                    h.stop_and_zero(&client);
+                }
                 continue;
             }
         }
@@ -195,27 +442,45 @@ fn cmd_run(socket_path: &Path, config_path: &Path) -> Result<(), String> {
         let Some(TelemetryEvent::Signal { name, active }) = snap.last_event else {
             continue;
         };
-        let Some(rule) = cfg.signals.get(&name) else {
-            continue;
-        };
 
-        if active {
-            ensure_hud_state(&client, &cfg, &matcher, &rule.want_state);
-            if rule.deploy_on_hold {
+        // 1. Discrete state-sync signal handling.
+        if let (Some(rule), Some(matcher)) = (cfg.signals.get(&name), matcher.as_ref()) {
+            if active {
+                ensure_hud_state(&client, &cfg, matcher, &rule.want_state);
+                if rule.deploy_on_hold {
+                    if let Some(ref deploy_key) = cfg.deploy_key {
+                        if let Err(e) = client.hold(deploy_key, true) {
+                            eprintln!("[cpit-hud] hold {deploy_key} on failed: {e}");
+                        } else {
+                            deploy_held_by = Some(name.clone());
+                        }
+                    }
+                }
+            } else if rule.deploy_on_hold && deploy_held_by.as_deref() == Some(name.as_str()) {
+                deploy_held_by = None;
                 if let Some(ref deploy_key) = cfg.deploy_key {
-                    if let Err(e) = client.hold(deploy_key, true) {
-                        eprintln!("[cpit-hud] hold {deploy_key} on failed: {e}");
-                    } else {
-                        deploy_held_by = Some(name);
+                    if let Err(e) = client.hold(deploy_key, false) {
+                        eprintln!("[cpit-hud] hold {deploy_key} off failed: {e}");
                     }
                 }
             }
-        } else if rule.deploy_on_hold && deploy_held_by.as_deref() == Some(name.as_str()) {
-            deploy_held_by = None;
-            if let Some(ref deploy_key) = cfg.deploy_key {
-                if let Err(e) = client.hold(deploy_key, false) {
-                    eprintln!("[cpit-hud] hold {deploy_key} off failed: {e}");
+        }
+
+        // 2. Closed-loop `axis_holds` signal handling.
+        if let Some((hold_name, hold_cfg, glyphs)) = hold_defs.get(&name) {
+            if active {
+                if let Some(mut existing) = active_holds.remove(&name) {
+                    existing.stop_and_zero(&client);
                 }
+                let running = spawn_axis_hold_worker(
+                    hold_name.clone(),
+                    socket_path.to_path_buf(),
+                    hold_cfg.clone(),
+                    Arc::clone(glyphs),
+                );
+                active_holds.insert(name, running);
+            } else if let Some(mut existing) = active_holds.remove(&name) {
+                existing.stop_and_zero(&client);
             }
         }
     }
@@ -227,8 +492,11 @@ fn ensure_hud_state(
     matcher: &TemplateMatcher,
     want_state: &str,
 ) {
+    let (Some(region), Some(cycle_key)) = (cfg.region, cfg.cycle_key.as_deref()) else {
+        return;
+    };
     for attempt in 0..=cfg.max_cycles {
-        let img = match capture_region(cfg.region) {
+        let img = match capture_region(region) {
             Ok(i) => i,
             Err(e) => {
                 eprintln!("[cpit-hud] capture failed: {e}");
@@ -254,11 +522,10 @@ fn ensure_hud_state(
                     return;
                 }
                 eprintln!(
-                    "[cpit-hud] HUD is '{current}' ({score:.2}), want '{want_state}' -> tapping {}",
-                    cfg.cycle_key
+                    "[cpit-hud] HUD is '{current}' ({score:.2}), want '{want_state}' -> tapping {cycle_key}"
                 );
-                if let Err(e) = client.tap(&cfg.cycle_key, cfg.tap_ms) {
-                    eprintln!("[cpit-hud] tap {} failed: {e}", cfg.cycle_key);
+                if let Err(e) = client.tap(cycle_key, cfg.tap_ms) {
+                    eprintln!("[cpit-hud] tap {cycle_key} failed: {e}");
                     return;
                 }
                 // Wait for the tap duration PLUS post-release HUD render settle time

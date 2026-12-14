@@ -48,3 +48,17 @@ make install
    ```bash
    cpit-hud run --config ~/.config/cpit-hud/nuclear-option.yaml
    ```
+
+## Closed-Loop HUD Axis Hold (`axis_holds:`)
+
+`cpit-hud` also includes a generic closed-loop HUD numeric controller (e.g. a sea-skimmer altitude hold) that reads any numeric HUD region (`value_region`, plus an optional `rate_region` for direct 0.1 m/s VSI feedback) and drives an additive, deadman-TTL `AxisOffset` in CPit while your physical stick remains live for temporary override.
+
+1. Capture a few screenshots of the numeric HUD region(s) and slice them into glyph templates (`0.ppm`–`9.ppm`, plus optional `minus.ppm` and `dot.ppm`):
+   ```bash
+   cpit-hud capture --delay-ms 3000 --region 2400,780,110,36 --out /tmp/alt.ppm
+   cpit-hud extract-glyphs --in /tmp/alt.ppm --out-dir ~/.config/cpit-hud/templates/digits --labels 045
+   ```
+2. Uncomment and adjust the `axis_holds:` block in `~/.config/cpit-hud/nuclear-option.yaml`, bind your throttle switch to `signal:sea_skimmer` in your CPit profile, and verify live digit parsing without sending inputs:
+   ```bash
+   cpit-hud test --delay-ms 3000 --config ~/.config/cpit-hud/nuclear-option.yaml
+   ```

@@ -1,0 +1,304 @@
+//! Generic closed-loop HUD numeric axis-hold controller.
+//!
+//! Pure, deterministic state machine implementing:
+//! - Arming range gate (`[arm_min, arm_max]`)
+//! - Proportional flare curve (`target_rate = clamp((target - value) * flare_gain, -max_neg_rate, max_pos_rate)`)
+//! - Inner PI rate controller with conditional-integration anti-windup
+//! - Direct HUD rate-of-change readout (`rate_region`) with filtered finite-difference fallback
+//! - Asymmetric output authority clamps, single-frame jump guard, ceiling disarm, and consecutive bad-frame auto-disarm
+
+use crate::config::AxisHoldConfig;
+
+/// Outcome of a single controller tick.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum StepOutcome {
+    /// Controller is active and commands this normalized axis offset (`-1.0..=1.0`) with deadman TTL.
+    Command { offset: f32, ttl_ms: u32 },
+    /// Single bad/glitch frame tolerated; hold off sending a reckless update (or hold last safe value).
+    HoldLast,
+    /// Safety condition triggered (or failed to arm); caller MUST zero the axis (`offset = 0.0, ttl_ms = 0`) and stop.
+    Disarmed(&'static str),
+}
+
+/// Pure closed-loop numeric axis controller.
+#[derive(Clone, Debug)]
+pub struct AxisHoldController {
+    cfg: AxisHoldConfig,
+    armed: bool,
+    last_value: Option<f32>,
+    est_rate: f32,
+    integral: f32,
+    bad_frames: u32,
+}
+
+impl AxisHoldController {
+    pub fn new(cfg: AxisHoldConfig) -> Self {
+        Self {
+            cfg,
+            armed: false,
+            last_value: None,
+            est_rate: 0.0,
+            integral: 0.0,
+            bad_frames: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    /// Attempts to arm using the initial HUD `value` reading.
+    pub fn try_arm(&mut self, value: Option<f32>) -> Result<(), &'static str> {
+        let Some(v) = value else {
+            return Err("initial HUD value unreadable");
+        };
+        if !v.is_finite() || v < self.cfg.arm_min || v > self.cfg.arm_max {
+            return Err("initial HUD value outside arm_min..=arm_max");
+        }
+        self.armed = true;
+        self.last_value = Some(v);
+        self.est_rate = 0.0;
+        self.integral = 0.0;
+        self.bad_frames = 0;
+        Ok(())
+    }
+
+    /// Resets internal state and disarms the controller.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+        self.last_value = None;
+        self.est_rate = 0.0;
+        self.integral = 0.0;
+        self.bad_frames = 0;
+    }
+
+    /// Advances the controller by one control tick of duration `dt_s` seconds.
+    ///
+    /// - `value`: primary HUD numeric readout (e.g. integer altitude).
+    /// - `direct_rate`: optional secondary HUD rate readout (e.g. 0.1 m/s VSI).
+    pub fn step(&mut self, value: Option<f32>, direct_rate: Option<f32>, dt_s: f32) -> StepOutcome {
+        if !self.armed {
+            return StepOutcome::Disarmed("not armed");
+        }
+        let dt = dt_s.max(1e-3);
+
+        // 1. Validate primary value & single-frame jump guard.
+        let valid_value = value.filter(|v| {
+            v.is_finite()
+                && self
+                    .last_value
+                    .is_none_or(|prev| (*v - prev).abs() <= self.cfg.max_value_jump)
+        });
+
+        let Some(v) = valid_value else {
+            self.bad_frames += 1;
+            if self.bad_frames >= self.cfg.max_bad_frames {
+                self.disarm();
+                return StepOutcome::Disarmed("too many consecutive unreadable/glitch HUD frames");
+            }
+            return StepOutcome::HoldLast;
+        };
+
+        // 2. Check optional upper safety ceiling.
+        if let Some(ceiling) = self.cfg.disarm_above {
+            if v > ceiling {
+                self.disarm();
+                return StepOutcome::Disarmed("value exceeded disarm_above ceiling");
+            }
+        }
+
+        // 3. Determine measured rate: prefer direct HUD rate readout, fall back to filtered derivative.
+        let prev = self.last_value.unwrap_or(v);
+        let raw_deriv = (v - prev) / dt;
+        self.est_rate = 0.35 * raw_deriv + 0.65 * self.est_rate;
+        self.last_value = Some(v);
+        self.bad_frames = 0;
+
+        let measured_rate = direct_rate
+            .filter(|r| r.is_finite())
+            .unwrap_or(self.est_rate);
+
+        // 4. Outer proportional flare curve: target_rate = clamp((target - v) * flare_gain, -max_neg, +max_pos).
+        let error = self.cfg.target - v;
+        let target_rate =
+            (error * self.cfg.flare_gain).clamp(-self.cfg.max_neg_rate, self.cfg.max_pos_rate);
+
+        // 5. Inner PI rate controller with conditional-integration anti-windup.
+        let rate_err = target_rate - measured_rate;
+        let p_term = self.cfg.kp * rate_err;
+        let candidate_integral = self.integral + rate_err * dt;
+        let unclamped = p_term + self.cfg.ki * candidate_integral;
+        let clamped = unclamped.clamp(self.cfg.min_output, self.cfg.max_output);
+
+        let pushing_into_saturation = (clamped >= self.cfg.max_output && rate_err > 0.0)
+            || (clamped <= self.cfg.min_output && rate_err < 0.0);
+        if !pushing_into_saturation {
+            self.integral = candidate_integral;
+        }
+
+        let offset = if self.cfg.invert { -clamped } else { clamped };
+        StepOutcome::Command {
+            offset,
+            ttl_ms: self.cfg.ttl_ms,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::config::Region;
+
+    fn sample_cfg() -> AxisHoldConfig {
+        AxisHoldConfig {
+            signal: "sea_skimmer".into(),
+            axis: "joy_axis:ABS_Y".into(),
+            invert: false,
+            value_region: Region {
+                x: 0,
+                y: 0,
+                w: 100,
+                h: 30,
+            },
+            rate_region: Some(Region {
+                x: 110,
+                y: 0,
+                w: 80,
+                h: 30,
+            }),
+            mask: None,
+            glyphs_dir: PathBuf::from("templates/digits"),
+            min_glyph_score: 0.5,
+            target: 10.0,
+            arm_min: 2.0,
+            arm_max: 100.0,
+            disarm_above: Some(150.0),
+            flare_gain: 0.30,
+            max_neg_rate: 12.0,
+            max_pos_rate: 18.0,
+            kp: 0.015,
+            ki: 0.015,
+            min_output: -0.15,
+            max_output: 0.25,
+            poll_hz: 20,
+            ttl_ms: 250,
+            max_value_jump: 25.0,
+            max_bad_frames: 3,
+        }
+    }
+
+    #[test]
+    fn arming_gate_enforces_range_and_readability() {
+        let mut ctrl = AxisHoldController::new(sample_cfg());
+        assert!(ctrl.try_arm(None).is_err());
+        assert!(ctrl.try_arm(Some(101.0)).is_err());
+        assert!(ctrl.try_arm(Some(1.0)).is_err());
+        assert!(!ctrl.is_armed());
+
+        assert!(ctrl.try_arm(Some(100.0)).is_ok());
+        assert!(ctrl.is_armed());
+    }
+
+    #[test]
+    fn simulated_sea_skimmer_descends_from_100m_and_holds_10m_without_water_impact() {
+        let cfg = sample_cfg();
+        let mut ctrl = AxisHoldController::new(cfg.clone());
+        ctrl.try_arm(Some(100.0)).unwrap();
+
+        // Simple vertical flight dynamics at ~180 m/s (~650 km/h):
+        // pitch offset commands vertical acceleration toward a steady V/S (~80 m/s per unit stick),
+        // with a small nose-heavy trim bias (-0.02) to verify the PI integrator auto-trims it out.
+        let dt = 1.0 / (cfg.poll_hz as f32);
+        let mut alt = 100.0f32;
+        let mut vs = 0.0f32;
+        let mut min_alt = alt;
+
+        for _ in 0..400 {
+            // Simulate quantized integer altimeter + 0.1 m/s VSI readout!
+            let hud_alt = alt.round();
+            let hud_vsi = (vs * 10.0).round() / 10.0;
+
+            let StepOutcome::Command { offset, ttl_ms } =
+                ctrl.step(Some(hud_alt), Some(hud_vsi), dt)
+            else {
+                panic!("expected active command during normal flight");
+            };
+            assert_eq!(ttl_ms, 250);
+            assert!(
+                (cfg.min_output..=cfg.max_output).contains(&offset),
+                "offset {offset} exceeded clamps"
+            );
+
+            // First-order pitch-to-V/S plant with trim bias.
+            let target_plant_vs = (offset - 0.02) * 120.0;
+            vs += (target_plant_vs - vs) * (dt / 0.4);
+            alt += vs * dt;
+            min_alt = min_alt.min(alt);
+        }
+
+        // Must never dip dangerously close to the water and must settle cleanly near 10m!
+        assert!(
+            min_alt > 7.5,
+            "overshot too close to water: min_alt={min_alt:.2}m"
+        );
+        assert!(
+            (alt - 10.0).abs() < 0.75,
+            "did not settle near 10m: final alt={alt:.2}m, vs={vs:.2}m/s"
+        );
+    }
+
+    #[test]
+    fn jump_guard_and_consecutive_bad_frames_trigger_safety_disarm() {
+        let mut ctrl = AxisHoldController::new(sample_cfg());
+        ctrl.try_arm(Some(30.0)).unwrap();
+
+        // Frame 1: impossible jump (+50m in 50ms) -> HoldLast (bad_frames = 1).
+        assert_eq!(
+            ctrl.step(Some(80.0), Some(0.0), 0.05),
+            StepOutcome::HoldLast
+        );
+        // Frame 2: unreadable HUD -> HoldLast (bad_frames = 2).
+        assert_eq!(ctrl.step(None, None, 0.05), StepOutcome::HoldLast);
+        // Frame 3: still unreadable -> Disarmed (bad_frames = 3 >= max_bad_frames).
+        assert!(matches!(
+            ctrl.step(None, None, 0.05),
+            StepOutcome::Disarmed(_)
+        ));
+        assert!(!ctrl.is_armed());
+    }
+
+    #[test]
+    fn ceiling_disarm_and_invert_flag_work() {
+        let mut cfg = sample_cfg();
+        cfg.invert = true;
+        let mut ctrl = AxisHoldController::new(cfg);
+        ctrl.try_arm(Some(50.0)).unwrap();
+
+        // Above target (50m > 10m) wants negative rate -> negative unclamped output -> inverted to positive!
+        let StepOutcome::Command { offset, .. } = ctrl.step(Some(50.0), Some(0.0), 0.05) else {
+            panic!("expected command");
+        };
+        assert!(
+            offset > 0.0,
+            "expected inverted positive offset, got {offset}"
+        );
+
+        // Climb above disarm_above (150m) in gradual steps -> auto-disarms.
+        let mut alt = 50.0;
+        let mut disarmed = false;
+        while alt <= 160.0 {
+            alt += 20.0;
+            if matches!(
+                ctrl.step(Some(alt), Some(15.0), 0.05),
+                StepOutcome::Disarmed(_)
+            ) {
+                disarmed = true;
+                break;
+            }
+        }
+        assert!(disarmed, "expected ceiling auto-disarm above 150m");
+    }
+}

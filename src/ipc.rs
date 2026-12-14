@@ -24,8 +24,19 @@ pub fn default_socket_path() -> PathBuf {
 pub enum IpcRequest {
     Hello,
     Watch,
-    Tap { target: String, duration_ms: u32 },
-    Hold { target: String, active: bool },
+    Tap {
+        target: String,
+        duration_ms: u32,
+    },
+    Hold {
+        target: String,
+        active: bool,
+    },
+    AxisOffset {
+        target: String,
+        offset: f32,
+        ttl_ms: u32,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -171,6 +182,19 @@ impl CpitClient {
             Ok(IpcResponse::Ok { .. }) => Ok(()),
             Ok(IpcResponse::Error { message }) => Err(message),
             Ok(other) => Err(format!("unexpected hold response: {other:?}")),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn axis_offset(&self, target: &str, offset: f32, ttl_ms: u32) -> Result<(), String> {
+        match self.send(&IpcRequest::AxisOffset {
+            target: target.to_string(),
+            offset,
+            ttl_ms,
+        }) {
+            Ok(IpcResponse::Ok { .. }) => Ok(()),
+            Ok(IpcResponse::Error { message }) => Err(message),
+            Ok(other) => Err(format!("unexpected axis_offset response: {other:?}")),
             Err(e) => Err(e.to_string()),
         }
     }
