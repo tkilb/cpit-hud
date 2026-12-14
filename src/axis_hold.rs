@@ -27,6 +27,8 @@ pub enum StepOutcome {
 #[derive(Clone, Debug)]
 pub struct AxisHoldController {
     cfg: AxisHoldConfig,
+    active_target: f32,
+    latched_target: Option<f32>,
     armed: bool,
     last_value: Option<f32>,
     est_rate: f32,
@@ -36,8 +38,11 @@ pub struct AxisHoldController {
 
 impl AxisHoldController {
     pub fn new(cfg: AxisHoldConfig) -> Self {
+        let active_target = cfg.target.unwrap_or(0.0);
         Self {
             cfg,
+            active_target,
+            latched_target: None,
             armed: false,
             last_value: None,
             est_rate: 0.0,
@@ -51,9 +56,14 @@ impl AxisHoldController {
         self.armed
     }
 
+    /// Returns the currently active setpoint (fixed `target`, latched initial value, or `alt_target`).
+    pub fn active_target(&self) -> f32 {
+        self.active_target
+    }
+
     /// Updates the live setpoint without disarming or resetting the trim integrator.
     pub fn set_target(&mut self, target: f32) {
-        self.cfg.target = target;
+        self.active_target = target;
     }
 
     /// Attempts to arm using the initial HUD `value` reading.
@@ -64,6 +74,10 @@ impl AxisHoldController {
         if !v.is_finite() || v < self.cfg.arm_min || v > self.cfg.arm_max {
             return Err("initial HUD value outside arm_min..=arm_max");
         }
+        self.active_target = match self.cfg.target {
+            Some(t) => t,
+            None => *self.latched_target.get_or_insert(v),
+        };
         self.armed = true;
         self.last_value = Some(v);
         self.est_rate = 0.0;
@@ -131,7 +145,7 @@ impl AxisHoldController {
             .unwrap_or(self.est_rate);
 
         // 4. Outer proportional flare curve: target_rate = clamp((target - v) * flare_gain, -max_neg, +max_pos).
-        let error = self.cfg.target - v;
+        let error = self.active_target - v;
         let target_rate =
             (error * self.cfg.flare_gain).clamp(-self.cfg.max_neg_rate, self.cfg.max_pos_rate);
 
@@ -187,7 +201,7 @@ mod tests {
             mask: None,
             glyphs_dir: PathBuf::from("templates/digits"),
             min_glyph_score: 0.5,
-            target: 10.0,
+            target: Some(10.0),
             alt_target: None,
             alt_target_signal: None,
             arm_min: 2.0,
@@ -369,5 +383,25 @@ mod tests {
             offset < 0.0,
             "switching target to 6.0 from 15.0 should command descent"
         );
+    }
+
+    #[test]
+    fn omitted_target_latches_initial_value_and_preserves_it_across_occlusion() {
+        let mut cfg = sample_cfg();
+        cfg.target = None;
+        cfg.arm_max = 10_000.0;
+        cfg.disarm_above = None;
+        cfg.rearm_on_occlusion = true;
+        let mut ctrl = AxisHoldController::new(cfg);
+
+        ctrl.try_arm(Some(3500.0)).unwrap();
+        assert!((ctrl.active_target() - 3500.0).abs() < 1e-4);
+
+        // Occlude for max_bad_frames -> Occluded, then recover at 3520.0 -> still targets 3500.0!
+        assert_eq!(ctrl.step(None, None, 0.05), StepOutcome::HoldLast);
+        assert_eq!(ctrl.step(None, None, 0.05), StepOutcome::HoldLast);
+        assert_eq!(ctrl.step(None, None, 0.05), StepOutcome::Occluded);
+        ctrl.try_arm(Some(3520.0)).unwrap();
+        assert!((ctrl.active_target() - 3500.0).abs() < 1e-4);
     }
 }

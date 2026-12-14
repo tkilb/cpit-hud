@@ -208,8 +208,9 @@ pub struct AxisHoldConfig {
     /// Minimum per-glyph IoU score (`0.0..=1.0`).
     #[serde(default = "default_min_glyph_score")]
     pub min_glyph_score: f32,
-    /// Desired target value (e.g. `10.0`).
-    pub target: f32,
+    /// Desired target value (e.g. `10.0`). Omit (`None`) to latch the initial HUD value on arm ("cruise hold").
+    #[serde(default)]
+    pub target: Option<f32>,
     /// Optional alternate target value toggled on the fly via `alt_target_signal` while active.
     #[serde(default)]
     pub alt_target: Option<f32>,

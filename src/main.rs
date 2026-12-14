@@ -396,7 +396,9 @@ fn spawn_axis_hold_worker(
         }
         eprintln!(
             "[cpit-hud] axis_hold '{name}' armed at {:?} -> holding {} on {}",
-            armed_val, cfg.target, cfg.axis
+            armed_val,
+            ctrl.active_target(),
+            cfg.axis
         );
 
         let mut last_tick = Instant::now();
@@ -423,12 +425,15 @@ fn spawn_axis_hold_worker(
                 break;
             }
 
-            let active_target = if worker_alt.load(Ordering::Relaxed) {
-                cfg.alt_target.unwrap_or(cfg.target)
-            } else {
-                cfg.target
-            };
-            ctrl.set_target(active_target);
+            if let Some(alt_t) = cfg.alt_target {
+                let base_t = cfg.target.unwrap_or_else(|| ctrl.active_target());
+                let active_target = if worker_alt.load(Ordering::Relaxed) {
+                    alt_t
+                } else {
+                    base_t
+                };
+                ctrl.set_target(active_target);
+            }
 
             let outcome = ctrl.step(value, direct_rate, dt_s);
             if verbose {
@@ -479,7 +484,9 @@ fn spawn_axis_hold_worker(
                         if ctrl.try_arm(probe).is_ok() {
                             eprintln!(
                                 "[cpit-hud] axis_hold '{name}' re-armed at {:?} -> holding {} on {}",
-                                probe, cfg.target, cfg.axis
+                                probe,
+                                ctrl.active_target(),
+                                cfg.axis
                             );
                             last_tick = Instant::now();
                             recovered = true;
@@ -643,11 +650,11 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
                 {
                     let was_alt = running.use_alt_target.fetch_xor(true, Ordering::SeqCst);
                     let new_target = if !was_alt {
-                        hold_cfg.alt_target.unwrap_or(hold_cfg.target)
+                        hold_cfg.alt_target
                     } else {
                         hold_cfg.target
                     };
-                    eprintln!("[cpit-hud] axis_hold '{hold_name}' target -> {new_target}");
+                    eprintln!("[cpit-hud] axis_hold '{hold_name}' target -> {new_target:?}");
                 }
             }
         }
