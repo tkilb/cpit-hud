@@ -20,6 +20,7 @@
 #      cpit-hud run --config ~/.config/cpit-hud/nuclear-option.yaml
 
 profile: nuclear-option
+window_relative: true
 
 # Upper-right CM label strip ("IR Flares" / "Radar ECM") on 3840x1600.
 # Adjust x,y,w,h if your resolution or HUD scale differs.

@@ -396,4 +396,44 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn parses_hyprctl_activewindow_origin() {
+        assert_eq!(
+            parse_hyprctl_origin(br#"{"at":[4,30],"size":[3832,1566],"fullscreen":0}"#),
+            Some((4, 30))
+        );
+        assert_eq!(
+            parse_hyprctl_origin(br#"{"at":[0,0],"size":[3840,1600],"fullscreen":2}"#),
+            Some((0, 0))
+        );
+        assert_eq!(parse_hyprctl_origin(b"{}"), None);
+        assert_eq!(parse_hyprctl_origin(b"invalid"), None);
+    }
+}
+
+/// Queries the focused Hyprland window's `(x, y)` origin via `hyprctl activewindow -j`.
+/// Returns `(0, 0)` if `hyprctl` is unavailable or no active window is reported.
+pub fn active_window_origin() -> (i32, i32) {
+    let Ok(out) = Command::new("hyprctl")
+        .args(["activewindow", "-j"])
+        .output()
+    else {
+        return (0, 0);
+    };
+    if !out.status.success() {
+        return (0, 0);
+    }
+    parse_hyprctl_origin(&out.stdout).unwrap_or((0, 0))
+}
+
+fn parse_hyprctl_origin(bytes: &[u8]) -> Option<(i32, i32)> {
+    let val: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let at = val.get("at")?.as_array()?;
+    if at.len() != 2 {
+        return None;
+    }
+    let x = at[0].as_i64()?.try_into().ok()?;
+    let y = at[1].as_i64()?.try_into().ok()?;
+    Some((x, y))
 }

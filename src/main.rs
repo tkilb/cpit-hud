@@ -21,7 +21,7 @@ use crate::ipc::{
     default_socket_path, read_frame, CpitClient, TelemetryEvent, TelemetrySnapshot,
     EXPECTED_PROTOCOL_VERSION,
 };
-use crate::vision::{capture_region, BinaryMask, PpmImage, TemplateMatcher};
+use crate::vision::{active_window_origin, capture_region, BinaryMask, PpmImage, TemplateMatcher};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -211,7 +211,14 @@ fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
         thread::sleep(Duration::from_millis(delay_ms));
     }
 
+    let (ox, oy) = if cfg.window_relative {
+        active_window_origin()
+    } else {
+        (0, 0)
+    };
+
     if let (Some(region), Some(matcher)) = (cfg.region, matcher.as_ref()) {
+        let region = region.offset(ox, oy);
         let t0 = Instant::now();
         let img = capture_region(region)?;
         let capture_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -240,8 +247,9 @@ fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
 
     for (name, hold) in &cfg.axis_holds {
         let glyphs = &hold_glyphs[name];
+        let val_region = hold.value_region.offset(ox, oy);
         let t0 = Instant::now();
-        let val_img = capture_region(hold.value_region)?;
+        let val_img = capture_region(val_region)?;
         let cap_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let t1 = Instant::now();
@@ -256,7 +264,7 @@ fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
             "[axis_hold:{name}] value Capture: {:.2} ms | Parse: {:.2} ms | Region: {} | text='{}' -> {:?}",
             cap_ms,
             parse_ms,
-            hold.value_region.grim_geometry(),
+            val_region.grim_geometry(),
             val_read.text,
             val_read.value
         );
@@ -265,6 +273,7 @@ fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
         }
 
         if let Some(rate_region) = hold.rate_region {
+            let rate_region = rate_region.offset(ox, oy);
             let t2 = Instant::now();
             let rate_img = capture_region(rate_region)?;
             let r_cap_ms = t2.elapsed().as_secs_f64() * 1000.0;
@@ -342,11 +351,20 @@ fn capture_hold_pair(
     }
 }
 
+fn resolve_origin(window_relative: bool) -> (i32, i32) {
+    if window_relative {
+        active_window_origin()
+    } else {
+        (0, 0)
+    }
+}
+
 fn spawn_axis_hold_worker(
     name: String,
     socket_path: PathBuf,
     cfg: AxisHoldConfig,
     glyphs: Arc<GlyphSet>,
+    window_relative: bool,
     verbose: bool,
 ) -> RunningAxisHold {
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -363,16 +381,24 @@ fn spawn_axis_hold_worker(
         // Initial arming check against value_region, retrying briefly if the HUD
         // is momentarily unreadable (e.g. a HUD element crossing the digits).
         let max_arm_attempts = cfg.max_bad_frames.max(1);
+        let mut win_origin = resolve_origin(window_relative);
+        let mut last_origin_refresh = Instant::now();
         let mut armed_val = None;
         for attempt in 1..=max_arm_attempts {
             if worker_stop.load(Ordering::SeqCst) {
                 return;
             }
-            let init_val = capture_region(cfg.value_region).ok().and_then(|img| {
-                glyphs
-                    .read_number_trimmed(&img, cfg.value_strip_prefix, cfg.value_strip_suffix)
-                    .value
-            });
+            if attempt > 1 {
+                win_origin = resolve_origin(window_relative);
+                last_origin_refresh = Instant::now();
+            }
+            let init_val = capture_region(cfg.value_region.offset(win_origin.0, win_origin.1))
+                .ok()
+                .and_then(|img| {
+                    glyphs
+                        .read_number_trimmed(&img, cfg.value_strip_prefix, cfg.value_strip_suffix)
+                        .value
+                });
             match ctrl.try_arm(init_val) {
                 Ok(()) => {
                     armed_val = init_val;
@@ -408,7 +434,16 @@ fn spawn_axis_hold_worker(
             let dt_s = last_tick.elapsed().as_secs_f32().max(1e-3);
             last_tick = loop_start;
 
-            let (val_img, rate_img) = match capture_hold_pair(cfg.value_region, cfg.rate_region) {
+            if window_relative && last_origin_refresh.elapsed() >= Duration::from_secs(1) {
+                win_origin = active_window_origin();
+                last_origin_refresh = Instant::now();
+            }
+
+            let eff_val_region = cfg.value_region.offset(win_origin.0, win_origin.1);
+            let eff_rate_region = cfg
+                .rate_region
+                .map(|r| r.offset(win_origin.0, win_origin.1));
+            let (val_img, rate_img) = match capture_hold_pair(eff_val_region, eff_rate_region) {
                 Some((v, r)) => (Some(v), r),
                 None => (None, None),
             };
@@ -416,6 +451,12 @@ fn spawn_axis_hold_worker(
                 glyphs.read_number_trimmed(img, cfg.value_strip_prefix, cfg.value_strip_suffix)
             });
             let value = val_read.as_ref().and_then(|r| r.value);
+            if window_relative && value.is_none() {
+                // Immediately refresh window origin on any unreadable frame so an accidental
+                // fullscreen toggle recovers on the very next 50 ms tick.
+                win_origin = active_window_origin();
+                last_origin_refresh = Instant::now();
+            }
             let rate_read = rate_img.as_ref().map(|img| {
                 glyphs.read_number_trimmed(img, cfg.rate_strip_prefix, cfg.rate_strip_suffix)
             });
@@ -472,15 +513,20 @@ fn spawn_axis_hold_worker(
                         if worker_stop.load(Ordering::SeqCst) {
                             break;
                         }
-                        let probe = capture_region(cfg.value_region).ok().and_then(|img| {
-                            glyphs
-                                .read_number_trimmed(
-                                    &img,
-                                    cfg.value_strip_prefix,
-                                    cfg.value_strip_suffix,
-                                )
-                                .value
-                        });
+                        win_origin = resolve_origin(window_relative);
+                        last_origin_refresh = Instant::now();
+                        let probe =
+                            capture_region(cfg.value_region.offset(win_origin.0, win_origin.1))
+                                .ok()
+                                .and_then(|img| {
+                                    glyphs
+                                        .read_number_trimmed(
+                                            &img,
+                                            cfg.value_strip_prefix,
+                                            cfg.value_strip_suffix,
+                                        )
+                                        .value
+                                });
                         if ctrl.try_arm(probe).is_ok() {
                             eprintln!(
                                 "[cpit-hud] axis_hold '{name}' re-armed at {:?} -> holding {} on {}",
@@ -641,6 +687,7 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
                     socket_path.to_path_buf(),
                     hold_cfg.clone(),
                     Arc::clone(glyphs),
+                    cfg.window_relative,
                     verbose,
                 );
                 active_holds.insert(name.clone(), running);
@@ -693,6 +740,8 @@ fn ensure_hud_state(
     let (Some(region), Some(cycle_key)) = (cfg.region, cfg.cycle_key.as_deref()) else {
         return;
     };
+    let (ox, oy) = resolve_origin(cfg.window_relative);
+    let region = region.offset(ox, oy);
     for attempt in 0..=cfg.max_cycles {
         let img = match capture_region(region) {
             Ok(i) => i,

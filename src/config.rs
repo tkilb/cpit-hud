@@ -21,6 +21,16 @@ impl Region {
         format!("{},{} {}x{}", self.x, self.y, self.w, self.h)
     }
 
+    /// Returns a copy of this region shifted by `(dx, dy)`.
+    pub fn offset(&self, dx: i32, dy: i32) -> Region {
+        Region {
+            x: self.x + dx,
+            y: self.y + dy,
+            w: self.w,
+            h: self.h,
+        }
+    }
+
     /// Returns the smallest bounding rectangle containing both `self` and `other`.
     pub fn union(&self, other: Region) -> Region {
         let x0 = self.x.min(other.x);
@@ -284,6 +294,11 @@ pub struct HudConfig {
     /// Optional CPit profile filter (only act when this profile is active).
     #[serde(default)]
     pub profile: Option<String>,
+    /// When `true`, interpret all capture regions relative to the focused compositor window's
+    /// `(x, y)` origin (via `hyprctl activewindow -j`), so HUD capture works identically in
+    /// fullscreen and tiled/windowed modes.
+    #[serde(default)]
+    pub window_relative: bool,
     /// Screen region to capture with `grim` for discrete state-sync (optional when only `axis_holds` is used).
     #[serde(default)]
     pub region: Option<Region>,
