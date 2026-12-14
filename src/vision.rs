@@ -81,6 +81,26 @@ impl PpmImage {
         }
         fs::write(path, self.to_bytes())
     }
+
+    /// Crops an in-bounds sub-rectangle `(x, y, w, h)` from this image in memory.
+    pub fn crop(&self, x: u32, y: u32, w: u32, h: u32) -> Option<Self> {
+        if w == 0 || h == 0 || x.checked_add(w)? > self.width || y.checked_add(h)? > self.height {
+            return None;
+        }
+        let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+        let src_stride = (self.width as usize) * 3;
+        let row_bytes = (w as usize) * 3;
+        let x_off = (x as usize) * 3;
+        for row in y..(y + h) {
+            let start = (row as usize) * src_stride + x_off;
+            rgb.extend_from_slice(&self.rgb[start..start + row_bytes]);
+        }
+        Some(Self {
+            width: w,
+            height: h,
+            rgb,
+        })
+    }
 }
 
 fn next_ppm_token<'a>(data: &'a [u8], cursor: &mut usize) -> Result<&'a [u8], String> {
@@ -330,5 +350,50 @@ mod tests {
             Some(("radar_ecm".into(), 1.0))
         );
         assert_eq!(matcher.classify(&sky).best, None);
+    }
+
+    #[test]
+    fn crop_and_region_union_preserve_exact_pixels() {
+        // 4x4 image where each pixel (x, y) encodes (x, y, x + y).
+        let mut rgb = Vec::with_capacity(4 * 4 * 3);
+        for y in 0..4u8 {
+            for x in 0..4u8 {
+                rgb.extend_from_slice(&[x, y, x + y]);
+            }
+        }
+        let img = PpmImage {
+            width: 4,
+            height: 4,
+            rgb,
+        };
+
+        let sub = img.crop(1, 2, 2, 2).expect("valid crop");
+        assert_eq!(sub.width, 2);
+        assert_eq!(sub.height, 2);
+        assert_eq!(sub.rgb, vec![1, 2, 3, 2, 2, 4, 1, 3, 4, 2, 3, 5]);
+        assert_eq!(img.crop(3, 0, 2, 1), None);
+        assert_eq!(img.crop(0, 0, 0, 1), None);
+
+        let a = Region {
+            x: 100,
+            y: 50,
+            w: 40,
+            h: 20,
+        };
+        let b = Region {
+            x: 90,
+            y: 20,
+            w: 60,
+            h: 20,
+        };
+        assert_eq!(
+            a.union(b),
+            Region {
+                x: 90,
+                y: 20,
+                w: 60,
+                h: 50,
+            }
+        );
     }
 }

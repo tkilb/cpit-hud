@@ -21,6 +21,20 @@ impl Region {
         format!("{},{} {}x{}", self.x, self.y, self.w, self.h)
     }
 
+    /// Returns the smallest bounding rectangle containing both `self` and `other`.
+    pub fn union(&self, other: Region) -> Region {
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = (self.x + self.w as i32).max(other.x + other.w as i32);
+        let y1 = (self.y + self.h as i32).max(other.y + other.h as i32);
+        Region {
+            x: x0,
+            y: y0,
+            w: (x1 - x0).max(1) as u32,
+            h: (y1 - y0).max(1) as u32,
+        }
+    }
+
     /// Parses `"x,y,w,h"` or `"x,y wxh"` geometry strings from CLI flags.
     pub fn parse(s: &str) -> Result<Self, String> {
         let trimmed = s.trim();

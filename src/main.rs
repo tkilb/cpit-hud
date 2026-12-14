@@ -305,6 +305,42 @@ impl RunningAxisHold {
     }
 }
 
+/// Captures `value_region` and optional `rate_region`. When both regions sit within
+/// a modest bounding box (<= 250k pixels), captures their union in a single `grim`
+/// invocation and crops both sub-regions in memory so they share the exact same frame.
+fn capture_hold_pair(
+    val_region: Region,
+    rate_region: Option<Region>,
+) -> Option<(PpmImage, Option<PpmImage>)> {
+    match rate_region {
+        None => Some((capture_region(val_region).ok()?, None)),
+        Some(rate_r) => {
+            let bounds = val_region.union(rate_r);
+            let area = u64::from(bounds.w) * u64::from(bounds.h);
+            if area <= 250_000 {
+                let combined = capture_region(bounds).ok()?;
+                let val_img = combined.crop(
+                    (val_region.x - bounds.x) as u32,
+                    (val_region.y - bounds.y) as u32,
+                    val_region.w,
+                    val_region.h,
+                )?;
+                let rate_img = combined.crop(
+                    (rate_r.x - bounds.x) as u32,
+                    (rate_r.y - bounds.y) as u32,
+                    rate_r.w,
+                    rate_r.h,
+                );
+                Some((val_img, rate_img))
+            } else {
+                let val_img = capture_region(val_region).ok()?;
+                let rate_img = capture_region(rate_r).ok();
+                Some((val_img, rate_img))
+            }
+        }
+    }
+}
+
 fn spawn_axis_hold_worker(
     name: String,
     socket_path: PathBuf,
@@ -319,25 +355,47 @@ fn spawn_axis_hold_worker(
     let handle = thread::spawn(move || {
         let client = CpitClient::new(&socket_path);
         let mut ctrl = AxisHoldController::new(cfg.clone());
+        let period = Duration::from_secs_f64(1.0 / f64::from(cfg.poll_hz));
 
-        // Initial arming check against value_region.
-        let init_val = capture_region(cfg.value_region).ok().and_then(|img| {
-            glyphs
-                .read_number_trimmed(&img, cfg.value_strip_prefix, cfg.value_strip_suffix)
-                .value
-        });
-        if let Err(reason) = ctrl.try_arm(init_val) {
-            eprintln!(
-                "[cpit-hud] axis_hold '{name}' refused to arm (value={init_val:?}): {reason}"
-            );
-            return;
+        // Initial arming check against value_region, retrying briefly if the HUD
+        // is momentarily unreadable (e.g. a HUD element crossing the digits).
+        let max_arm_attempts = cfg.max_bad_frames.max(1);
+        let mut armed_val = None;
+        for attempt in 1..=max_arm_attempts {
+            if worker_stop.load(Ordering::SeqCst) {
+                return;
+            }
+            let init_val = capture_region(cfg.value_region).ok().and_then(|img| {
+                glyphs
+                    .read_number_trimmed(&img, cfg.value_strip_prefix, cfg.value_strip_suffix)
+                    .value
+            });
+            match ctrl.try_arm(init_val) {
+                Ok(()) => {
+                    armed_val = init_val;
+                    break;
+                }
+                Err(reason) if init_val.is_none() && attempt < max_arm_attempts => {
+                    if verbose {
+                        eprintln!(
+                            "[cpit-hud] [{name}] arm retry {attempt}/{max_arm_attempts}: {reason}"
+                        );
+                    }
+                    thread::sleep(period);
+                }
+                Err(reason) => {
+                    eprintln!(
+                        "[cpit-hud] axis_hold '{name}' refused to arm (value={init_val:?}): {reason}"
+                    );
+                    return;
+                }
+            }
         }
         eprintln!(
             "[cpit-hud] axis_hold '{name}' armed at {:?} -> holding {} on {}",
-            init_val, cfg.target, cfg.axis
+            armed_val, cfg.target, cfg.axis
         );
 
-        let period = Duration::from_secs_f64(1.0 / f64::from(cfg.poll_hz));
         let mut last_tick = Instant::now();
 
         while !worker_stop.load(Ordering::SeqCst) {
@@ -345,14 +403,16 @@ fn spawn_axis_hold_worker(
             let dt_s = last_tick.elapsed().as_secs_f32().max(1e-3);
             last_tick = loop_start;
 
-            let val_read = capture_region(cfg.value_region).ok().map(|img| {
-                glyphs.read_number_trimmed(&img, cfg.value_strip_prefix, cfg.value_strip_suffix)
+            let (val_img, rate_img) = match capture_hold_pair(cfg.value_region, cfg.rate_region) {
+                Some((v, r)) => (Some(v), r),
+                None => (None, None),
+            };
+            let val_read = val_img.as_ref().map(|img| {
+                glyphs.read_number_trimmed(img, cfg.value_strip_prefix, cfg.value_strip_suffix)
             });
             let value = val_read.as_ref().and_then(|r| r.value);
-            let rate_read = cfg.rate_region.and_then(|r| {
-                capture_region(r).ok().map(|img| {
-                    glyphs.read_number_trimmed(&img, cfg.rate_strip_prefix, cfg.rate_strip_suffix)
-                })
+            let rate_read = rate_img.as_ref().map(|img| {
+                glyphs.read_number_trimmed(img, cfg.rate_strip_prefix, cfg.rate_strip_suffix)
             });
             let direct_rate = rate_read.as_ref().and_then(|r| r.value);
 
