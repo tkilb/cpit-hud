@@ -45,6 +45,9 @@ enum Commands {
         /// Path to `cpit-hud` YAML config file.
         #[arg(short, long)]
         config: PathBuf,
+        /// Log per-tick telemetry for active `axis_holds`.
+        #[arg(short, long, default_value_t = false)]
+        verbose: bool,
     },
 
     /// Capture a cropped HUD region via `grim` and save it as a `.ppm` reference template.
@@ -95,7 +98,7 @@ fn main() -> ExitCode {
     let socket_path = cli.socket.unwrap_or_else(default_socket_path);
 
     let res = match cli.command {
-        Commands::Run { config } => cmd_run(&socket_path, &config),
+        Commands::Run { config, verbose } => cmd_run(&socket_path, &config, verbose),
         Commands::Capture {
             region,
             out,
@@ -307,6 +310,7 @@ fn spawn_axis_hold_worker(
     socket_path: PathBuf,
     cfg: AxisHoldConfig,
     glyphs: Arc<GlyphSet>,
+    verbose: bool,
 ) -> RunningAxisHold {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let worker_stop = Arc::clone(&stop_flag);
@@ -341,24 +345,38 @@ fn spawn_axis_hold_worker(
             let dt_s = last_tick.elapsed().as_secs_f32().max(1e-3);
             last_tick = loop_start;
 
-            let value = capture_region(cfg.value_region).ok().and_then(|img| {
-                glyphs
-                    .read_number_trimmed(&img, cfg.value_strip_prefix, cfg.value_strip_suffix)
-                    .value
+            let val_read = capture_region(cfg.value_region).ok().map(|img| {
+                glyphs.read_number_trimmed(&img, cfg.value_strip_prefix, cfg.value_strip_suffix)
             });
-            let direct_rate = cfg.rate_region.and_then(|r| {
-                capture_region(r).ok().and_then(|img| {
-                    glyphs
-                        .read_number_trimmed(&img, cfg.rate_strip_prefix, cfg.rate_strip_suffix)
-                        .value
+            let value = val_read.as_ref().and_then(|r| r.value);
+            let rate_read = cfg.rate_region.and_then(|r| {
+                capture_region(r).ok().map(|img| {
+                    glyphs.read_number_trimmed(&img, cfg.rate_strip_prefix, cfg.rate_strip_suffix)
                 })
             });
+            let direct_rate = rate_read.as_ref().and_then(|r| r.value);
 
             if worker_stop.load(Ordering::SeqCst) {
                 break;
             }
 
-            match ctrl.step(value, direct_rate, dt_s) {
+            let outcome = ctrl.step(value, direct_rate, dt_s);
+            if verbose {
+                let outcome_str = match &outcome {
+                    StepOutcome::Command { offset, .. } => format!("offset={offset:+.4}"),
+                    StepOutcome::HoldLast => "HoldLast".to_string(),
+                    StepOutcome::Disarmed(reason) => format!("Disarmed({reason})"),
+                };
+                eprintln!(
+                    "[cpit-hud] [{name}] val={:?} ('{}') rate={:?} ('{}') -> {outcome_str}",
+                    value,
+                    val_read.as_ref().map(|r| r.text.as_str()).unwrap_or(""),
+                    direct_rate,
+                    rate_read.as_ref().map(|r| r.text.as_str()).unwrap_or(""),
+                );
+            }
+
+            match outcome {
                 StepOutcome::Command { offset, ttl_ms } => {
                     if let Err(e) = client.axis_offset(&cfg.axis, offset, ttl_ms) {
                         eprintln!("[cpit-hud] axis_hold '{name}' IPC error: {e}");
@@ -388,7 +406,7 @@ fn spawn_axis_hold_worker(
     }
 }
 
-fn cmd_run(socket_path: &Path, config_path: &Path) -> Result<(), String> {
+fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), String> {
     let cfg = HudConfig::load(config_path)?;
     let matcher = if !cfg.signals.is_empty() {
         Some(TemplateMatcher::load(cfg.mask, cfg.min_score, &cfg.states)?)
@@ -497,6 +515,7 @@ fn cmd_run(socket_path: &Path, config_path: &Path) -> Result<(), String> {
                     socket_path.to_path_buf(),
                     hold_cfg.clone(),
                     Arc::clone(glyphs),
+                    verbose,
                 );
                 active_holds.insert(name, running);
             } else if let Some(mut existing) = active_holds.remove(&name) {
