@@ -63,16 +63,18 @@ signals:
 #     signal: sea_skimmer
 #     axis: joy_axis:ABS_Y
 #     invert: false                 # flip to true if positive ABS_Y pitches nose down
-#     value_region:                 # digital altimeter (integer meters)
-#       x: 2400
-#       y: 780
-#       w: 110
-#       h: 36
-#     rate_region:                  # optional VSI readout (0.1 m/s delta)
-#       x: 2520
-#       y: 780
-#       w: 95
-#       h: 30
+#     value_region:                 # digital altimeter (e.g. `17m`)
+#       x: 2214
+#       y: 786
+#       w: 100
+#       h: 26
+#     value_strip_suffix: 1         # strip trailing `m`
+#     rate_region:                  # optional VSI readout (e.g. `+1.0m/s`)
+#       x: 2214
+#       y: 756
+#       w: 146
+#       h: 26
+#     rate_strip_suffix: 3          # strip trailing `m`, `/`, `s`
 #     glyphs_dir: templates/digits
 #     min_glyph_score: 0.50
 #     target: 10.0                  # hold 10m ASL

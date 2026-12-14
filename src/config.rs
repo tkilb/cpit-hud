@@ -171,9 +171,21 @@ pub struct AxisHoldConfig {
     pub invert: bool,
     /// Primary HUD numeric region (e.g. integer altimeter).
     pub value_region: Region,
+    /// Optional number of leading non-numeric spans to strip from `value_region` (e.g. `2` for `R[15m]`).
+    #[serde(default)]
+    pub value_strip_prefix: usize,
+    /// Optional number of trailing non-numeric spans to strip from `value_region` (e.g. `1` for `17m`).
+    #[serde(default)]
+    pub value_strip_suffix: usize,
     /// Optional secondary HUD numeric region for direct rate-of-change readout (e.g. VSI in 0.1 m/s).
     #[serde(default)]
     pub rate_region: Option<Region>,
+    /// Optional number of leading non-numeric spans to strip from `rate_region`.
+    #[serde(default)]
+    pub rate_strip_prefix: usize,
+    /// Optional number of trailing non-numeric spans to strip from `rate_region` (e.g. `3` for `+1.0m/s`).
+    #[serde(default)]
+    pub rate_strip_suffix: usize,
     /// Optional color mask override (defaults to top-level `mask`).
     #[serde(default)]
     pub mask: Option<ColorMaskConfig>,

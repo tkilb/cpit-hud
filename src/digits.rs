@@ -322,9 +322,21 @@ impl GlyphSet {
     }
 
     /// Reads and parses a number from `img`.
+    #[allow(dead_code)]
     pub fn read_number(&self, img: &PpmImage) -> NumericRead {
+        self.read_number_trimmed(img, 0, 0)
+    }
+
+    /// Reads and parses a number from `img`, stripping `strip_prefix` leading
+    /// spans and `strip_suffix` trailing spans (e.g. unit labels like `m` or `m/s`).
+    pub fn read_number_trimmed(
+        &self,
+        img: &PpmImage,
+        strip_prefix: usize,
+        strip_suffix: usize,
+    ) -> NumericRead {
         let mask = BinaryMask::from_ppm(img, &self.mask_cfg);
-        let Some((line_top, line_bottom, spans)) = segment_line(&mask) else {
+        let Some((_all_top, _all_bottom, spans)) = segment_line(&mask) else {
             return NumericRead {
                 value: None,
                 text: String::new(),
@@ -332,11 +344,47 @@ impl GlyphSet {
             };
         };
 
-        let mut text = String::with_capacity(spans.len());
-        let mut glyphs = Vec::with_capacity(spans.len());
+        if spans.len() <= strip_prefix + strip_suffix {
+            return NumericRead {
+                value: None,
+                text: String::new(),
+                glyphs: Vec::new(),
+            };
+        }
+
+        let kept = &spans[strip_prefix..spans.len() - strip_suffix];
+        let w = mask.width as usize;
+        let mut line_top = mask.height;
+        let mut line_bottom = 0u32;
+        for span in kept {
+            for y in 0..mask.height {
+                let row_off = (y as usize) * w;
+                let mut row_has_px = false;
+                for x in span.x0..=span.x1 {
+                    if mask.bits[row_off + (x as usize)] {
+                        row_has_px = true;
+                        break;
+                    }
+                }
+                if row_has_px {
+                    line_top = line_top.min(y);
+                    line_bottom = line_bottom.max(y);
+                }
+            }
+        }
+        if line_top > line_bottom {
+            return NumericRead {
+                value: None,
+                text: String::new(),
+                glyphs: Vec::new(),
+            };
+        }
+
+        let mut text = String::with_capacity(kept.len());
+        let mut glyphs = Vec::with_capacity(kept.len());
         let mut all_confident = true;
 
-        for span in spans {
+        for span in kept {
             let live = NormGlyph::from_submask(&mask, span.x0, span.x1, line_top, line_bottom);
             let mut best_ch = '?';
             let mut best_score = 0.0f32;
@@ -505,5 +553,25 @@ mod tests {
         let read = glyphs.read_number(&sky);
         assert_eq!(read.value, None);
         assert!(read.text.is_empty());
+    }
+
+    #[test]
+    fn trims_prefix_and_suffix_unit_spans() {
+        let glyphs = build_test_glyph_set();
+        // Simulate 1 trailing unit span (e.g. "17m") using an extra glyph at the end.
+        let img = render_hud_text("170", 2, 6);
+        let read = glyphs.read_number_trimmed(&img, 0, 1);
+        assert_eq!(read.text, "17");
+        assert_eq!(read.value, Some(17.0));
+
+        // Simulate 1 leading + 2 trailing spans.
+        let img2 = render_hud_text("9-2.400", 2, 6);
+        let read2 = glyphs.read_number_trimmed(&img2, 1, 2);
+        assert_eq!(read2.text, "-2.4");
+        assert!((read2.value.unwrap() - (-2.4)).abs() < 1e-4);
+
+        // Over-trimming returns None cleanly.
+        let read3 = glyphs.read_number_trimmed(&img, 2, 2);
+        assert_eq!(read3.value, None);
     }
 }

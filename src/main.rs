@@ -170,6 +170,9 @@ fn cmd_extract_glyphs(
         ));
     }
     for (ch, crop) in chars.into_iter().zip(crops) {
+        if ch == '_' {
+            continue;
+        }
         let filename = glyph_filename(ch)?;
         let dst = out_dir.join(filename);
         crop.save(&dst)
@@ -239,7 +242,11 @@ fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
         let cap_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let t1 = Instant::now();
-        let val_read = glyphs.read_number(&val_img);
+        let val_read = glyphs.read_number_trimmed(
+            &val_img,
+            hold.value_strip_prefix,
+            hold.value_strip_suffix,
+        );
         let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
         println!(
@@ -258,7 +265,11 @@ fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
             let t2 = Instant::now();
             let rate_img = capture_region(rate_region)?;
             let r_cap_ms = t2.elapsed().as_secs_f64() * 1000.0;
-            let rate_read = glyphs.read_number(&rate_img);
+            let rate_read = glyphs.read_number_trimmed(
+                &rate_img,
+                hold.rate_strip_prefix,
+                hold.rate_strip_suffix,
+            );
             println!(
                 "[axis_hold:{name}] rate  Capture: {:.2} ms | Region: {} | text='{}' -> {:?}",
                 r_cap_ms,
@@ -266,6 +277,9 @@ fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
                 rate_read.text,
                 rate_read.value
             );
+            for (ch, score) in &rate_read.glyphs {
+                println!("  - '{ch}': IoU = {score:.3}");
+            }
         }
     }
 
@@ -303,9 +317,11 @@ fn spawn_axis_hold_worker(
         let mut ctrl = AxisHoldController::new(cfg.clone());
 
         // Initial arming check against value_region.
-        let init_val = capture_region(cfg.value_region)
-            .ok()
-            .and_then(|img| glyphs.read_number(&img).value);
+        let init_val = capture_region(cfg.value_region).ok().and_then(|img| {
+            glyphs
+                .read_number_trimmed(&img, cfg.value_strip_prefix, cfg.value_strip_suffix)
+                .value
+        });
         if let Err(reason) = ctrl.try_arm(init_val) {
             eprintln!(
                 "[cpit-hud] axis_hold '{name}' refused to arm (value={init_val:?}): {reason}"
@@ -325,13 +341,17 @@ fn spawn_axis_hold_worker(
             let dt_s = last_tick.elapsed().as_secs_f32().max(1e-3);
             last_tick = loop_start;
 
-            let value = capture_region(cfg.value_region)
-                .ok()
-                .and_then(|img| glyphs.read_number(&img).value);
+            let value = capture_region(cfg.value_region).ok().and_then(|img| {
+                glyphs
+                    .read_number_trimmed(&img, cfg.value_strip_prefix, cfg.value_strip_suffix)
+                    .value
+            });
             let direct_rate = cfg.rate_region.and_then(|r| {
-                capture_region(r)
-                    .ok()
-                    .and_then(|img| glyphs.read_number(&img).value)
+                capture_region(r).ok().and_then(|img| {
+                    glyphs
+                        .read_number_trimmed(&img, cfg.rate_strip_prefix, cfg.rate_strip_suffix)
+                        .value
+                })
             });
 
             if worker_stop.load(Ordering::SeqCst) {
