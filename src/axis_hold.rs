@@ -51,6 +51,11 @@ impl AxisHoldController {
         self.armed
     }
 
+    /// Updates the live setpoint without disarming or resetting the trim integrator.
+    pub fn set_target(&mut self, target: f32) {
+        self.cfg.target = target;
+    }
+
     /// Attempts to arm using the initial HUD `value` reading.
     pub fn try_arm(&mut self, value: Option<f32>) -> Result<(), &'static str> {
         let Some(v) = value else {
@@ -183,6 +188,8 @@ mod tests {
             glyphs_dir: PathBuf::from("templates/digits"),
             min_glyph_score: 0.5,
             target: 10.0,
+            alt_target: None,
+            alt_target_signal: None,
             arm_min: 2.0,
             arm_max: 100.0,
             disarm_above: Some(150.0),
@@ -343,5 +350,24 @@ mod tests {
             }
         }
         assert!(hard_disarmed, "expected ceiling hard-disarm");
+    }
+
+    #[test]
+    fn live_set_target_switches_setpoint_without_disarming() {
+        let mut ctrl = AxisHoldController::new(sample_cfg());
+        ctrl.try_arm(Some(15.0)).unwrap();
+        assert!(matches!(
+            ctrl.step(Some(15.0), Some(0.0), 0.05),
+            StepOutcome::Command { .. }
+        ));
+        ctrl.set_target(6.0);
+        assert!(ctrl.is_armed());
+        let StepOutcome::Command { offset, .. } = ctrl.step(Some(15.0), Some(0.0), 0.05) else {
+            panic!("expected command after target switch");
+        };
+        assert!(
+            offset < 0.0,
+            "switching target to 6.0 from 15.0 should command descent"
+        );
     }
 }

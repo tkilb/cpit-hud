@@ -77,7 +77,9 @@ signals:
 #     rate_strip_suffix: 3          # strip trailing `m`, `/`, `s`
 #     glyphs_dir: templates/digits
 #     min_glyph_score: 0.50
-#     target: 10.0                  # hold 10m ASL
+#     target: 15.0                  # default cruise skim 15m ASL
+#     alt_target: 6.0               # optional alternate setpoint (toggled on the fly)
+#     alt_target_signal: sea_skimmer_alt
 #     arm_min: 2.0
 #     arm_max: 100.0                # only allowed to arm at <= 100m
 #     disarm_above: 150.0

@@ -210,6 +210,12 @@ pub struct AxisHoldConfig {
     pub min_glyph_score: f32,
     /// Desired target value (e.g. `10.0`).
     pub target: f32,
+    /// Optional alternate target value toggled on the fly via `alt_target_signal` while active.
+    #[serde(default)]
+    pub alt_target: Option<f32>,
+    /// Optional CPit `signal:<name>` whose rising edge toggles between `target` and `alt_target` while active.
+    #[serde(default)]
+    pub alt_target_signal: Option<String>,
     /// Minimum value allowed to arm when signal turns on.
     pub arm_min: f32,
     /// Maximum value allowed to arm when signal turns on.
@@ -385,6 +391,11 @@ impl HudConfig {
             }
             if hold.max_bad_frames == 0 {
                 return Err(format!("axis_holds.{name}: max_bad_frames must be >= 1"));
+            }
+            if hold.alt_target.is_some() != hold.alt_target_signal.is_some() {
+                return Err(format!(
+                    "axis_holds.{name}: alt_target and alt_target_signal must be set together"
+                ));
             }
         }
 

@@ -291,6 +291,7 @@ fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
 
 struct RunningAxisHold {
     stop_flag: Arc<AtomicBool>,
+    use_alt_target: Arc<AtomicBool>,
     axis: String,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -350,6 +351,8 @@ fn spawn_axis_hold_worker(
 ) -> RunningAxisHold {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let worker_stop = Arc::clone(&stop_flag);
+    let use_alt_target = Arc::new(AtomicBool::new(false));
+    let worker_alt = Arc::clone(&use_alt_target);
     let axis = cfg.axis.clone();
 
     let handle = thread::spawn(move || {
@@ -419,6 +422,13 @@ fn spawn_axis_hold_worker(
             if worker_stop.load(Ordering::SeqCst) {
                 break;
             }
+
+            let active_target = if worker_alt.load(Ordering::Relaxed) {
+                cfg.alt_target.unwrap_or(cfg.target)
+            } else {
+                cfg.target
+            };
+            ctrl.set_target(active_target);
 
             let outcome = ctrl.step(value, direct_rate, dt_s);
             if verbose {
@@ -498,6 +508,7 @@ fn spawn_axis_hold_worker(
 
     RunningAxisHold {
         stop_flag,
+        use_alt_target,
         axis,
         handle: Some(handle),
     }
@@ -512,6 +523,7 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
     };
 
     let mut hold_defs: BTreeMap<String, (String, AxisHoldConfig, Arc<GlyphSet>)> = BTreeMap::new();
+    let mut alt_signal_to_primary: BTreeMap<String, String> = BTreeMap::new();
     for (name, hold) in &cfg.axis_holds {
         let mask = hold.mask.unwrap_or(cfg.mask);
         let glyphs = Arc::new(GlyphSet::load_dir(
@@ -519,6 +531,9 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
             mask,
             hold.min_glyph_score,
         )?);
+        if let Some(ref alt_sig) = hold.alt_target_signal {
+            alt_signal_to_primary.insert(alt_sig.clone(), hold.signal.clone());
+        }
         hold_defs.insert(hold.signal.clone(), (name.clone(), hold.clone(), glyphs));
     }
 
@@ -614,9 +629,26 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
                     Arc::clone(glyphs),
                     verbose,
                 );
-                active_holds.insert(name, running);
+                active_holds.insert(name.clone(), running);
             } else if let Some(mut existing) = active_holds.remove(&name) {
                 existing.stop_and_zero(&client);
+            }
+        }
+
+        // 3. Optional secondary target toggle signal for an active `axis_hold`.
+        if active {
+            if let Some(primary_sig) = alt_signal_to_primary.get(&name) {
+                if let (Some(running), Some((hold_name, hold_cfg, _))) =
+                    (active_holds.get(primary_sig), hold_defs.get(primary_sig))
+                {
+                    let was_alt = running.use_alt_target.fetch_xor(true, Ordering::SeqCst);
+                    let new_target = if !was_alt {
+                        hold_cfg.alt_target.unwrap_or(hold_cfg.target)
+                    } else {
+                        hold_cfg.target
+                    };
+                    eprintln!("[cpit-hud] axis_hold '{hold_name}' target -> {new_target}");
+                }
             }
         }
     }
