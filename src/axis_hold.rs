@@ -32,6 +32,7 @@ pub struct AxisHoldController {
     live_direct_rate: Option<f32>,
     rate_floor: Option<f32>,
     level_off_capture: bool,
+    bypass_jump_guard: bool,
     armed: bool,
     last_value: Option<f32>,
     est_rate: f32,
@@ -51,6 +52,7 @@ impl AxisHoldController {
             live_direct_rate: None,
             rate_floor: None,
             level_off_capture: false,
+            bypass_jump_guard: false,
             armed: false,
             last_value: None,
             est_rate: 0.0,
@@ -104,6 +106,7 @@ impl AxisHoldController {
         self.live_direct_rate = None;
         self.rate_floor = None;
         self.level_off_capture = self.cfg.target.is_none() && !self.cfg.direct_rate;
+        self.bypass_jump_guard = false;
         if let Some(v) = self.last_value {
             self.active_target = v;
             self.latched_target = Some(v);
@@ -111,11 +114,13 @@ impl AxisHoldController {
     }
 
     /// Switches to holding a fixed `target` on a different measurement source (e.g. secondary
-    /// monitor region), clearing only the jump-guard baseline while preserving integrator trim.
+    /// monitor region), clearing the jump-guard baseline and bypassing step-jump rejection
+    /// (since terrain/clearance readouts can legitimately step across cliffs/structures).
     pub fn switch_source_target(&mut self, target: f32) {
         self.live_direct_rate = None;
         self.rate_floor = None;
         self.level_off_capture = false;
+        self.bypass_jump_guard = true;
         self.active_target = target;
         self.latched_target = Some(target);
         self.last_value = None;
@@ -127,12 +132,14 @@ impl AxisHoldController {
         self.live_direct_rate = None;
         self.rate_floor = None;
         self.level_off_capture = self.cfg.target.is_none() && !self.cfg.direct_rate;
+        self.bypass_jump_guard = false;
         self.latched_target = None;
         self.last_value = None;
     }
 
     /// Clears only the jump-guard baseline (e.g. when returning from a secondary source to direct rate).
     pub fn clear_jump_baseline(&mut self) {
+        self.bypass_jump_guard = false;
         self.last_value = None;
     }
 
@@ -167,6 +174,7 @@ impl AxisHoldController {
     pub fn disarm(&mut self) {
         self.armed = false;
         self.level_off_capture = false;
+        self.bypass_jump_guard = false;
         self.last_value = None;
         self.est_rate = 0.0;
         self.last_measured_rate = None;
@@ -185,12 +193,13 @@ impl AxisHoldController {
         }
         let dt = dt_s.max(1e-3);
 
-        // 1. Validate primary value & single-frame jump guard.
+        // 1. Validate primary value & single-frame jump guard (bypassed on secondary monitor sources).
         let valid_value = value.filter(|v| {
             v.is_finite()
-                && self
-                    .last_value
-                    .is_none_or(|prev| (*v - prev).abs() <= self.cfg.max_value_jump)
+                && (self.bypass_jump_guard
+                    || self
+                        .last_value
+                        .is_none_or(|prev| (*v - prev).abs() <= self.cfg.max_value_jump))
         });
 
         let Some(v) = valid_value else {

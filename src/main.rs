@@ -921,7 +921,9 @@ fn spawn_axis_hold_worker(
                                         .value
                                 });
                         if ctrl.try_arm(probe).is_ok() {
-                            if use_monitor_source {
+                            if let LiveModeCmd::MonitorTarget(t) = live_cmd {
+                                ctrl.switch_source_target(t);
+                            } else if use_monitor_source {
                                 ctrl.clear_jump_baseline();
                             }
                             eprintln!(
