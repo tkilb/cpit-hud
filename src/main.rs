@@ -459,39 +459,38 @@ impl HoldBelowTracker {
     }
 }
 
-/// Captures `value_region` and optional `rate_region`. When both regions sit within
-/// a modest bounding box (<= 250k pixels), captures their union in a single `grim`
-/// invocation and crops both sub-regions in memory so they share the exact same frame.
-fn capture_hold_pair(
+/// Captures `value_region` plus optional `rate_region` and `monitor_region`. When all active
+/// regions sit within a modest bounding box (<= 250k pixels), captures their union in a single
+/// `grim` invocation and crops each sub-region in memory so they share the exact same frame.
+fn capture_hold_regions(
     val_region: Region,
     rate_region: Option<Region>,
-) -> Option<(PpmImage, Option<PpmImage>)> {
-    match rate_region {
-        None => Some((capture_region(val_region).ok()?, None)),
-        Some(rate_r) => {
-            let bounds = val_region.union(rate_r);
-            let area = u64::from(bounds.w) * u64::from(bounds.h);
-            if area <= 250_000 {
-                let combined = capture_region(bounds).ok()?;
-                let val_img = combined.crop(
-                    (val_region.x - bounds.x) as u32,
-                    (val_region.y - bounds.y) as u32,
-                    val_region.w,
-                    val_region.h,
-                )?;
-                let rate_img = combined.crop(
-                    (rate_r.x - bounds.x) as u32,
-                    (rate_r.y - bounds.y) as u32,
-                    rate_r.w,
-                    rate_r.h,
-                );
-                Some((val_img, rate_img))
-            } else {
-                let val_img = capture_region(val_region).ok()?;
-                let rate_img = capture_region(rate_r).ok();
-                Some((val_img, rate_img))
-            }
-        }
+    monitor_region: Option<Region>,
+) -> Option<(PpmImage, Option<PpmImage>, Option<PpmImage>)> {
+    if rate_region.is_none() && monitor_region.is_none() {
+        return Some((capture_region(val_region).ok()?, None, None));
+    }
+    let mut bounds = val_region;
+    if let Some(r) = rate_region {
+        bounds = bounds.union(r);
+    }
+    if let Some(m) = monitor_region {
+        bounds = bounds.union(m);
+    }
+    let area = u64::from(bounds.w) * u64::from(bounds.h);
+    if area <= 250_000 {
+        let combined = capture_region(bounds).ok()?;
+        let crop_sub =
+            |r: Region| combined.crop((r.x - bounds.x) as u32, (r.y - bounds.y) as u32, r.w, r.h);
+        let val_img = crop_sub(val_region)?;
+        let rate_img = rate_region.and_then(crop_sub);
+        let mon_img = monitor_region.and_then(crop_sub);
+        Some((val_img, rate_img, mon_img))
+    } else {
+        let val_img = capture_region(val_region).ok()?;
+        let rate_img = rate_region.and_then(|r| capture_region(r).ok());
+        let mon_img = monitor_region.and_then(|m| capture_region(m).ok());
+        Some((val_img, rate_img, mon_img))
     }
 }
 
@@ -703,17 +702,22 @@ fn spawn_axis_hold_worker(
             let eff_rate_region = cfg
                 .rate_region
                 .map(|r| r.offset(win_origin.0, win_origin.1));
-            let (val_img, rate_img) = match capture_hold_pair(eff_val_region, eff_rate_region) {
-                Some((v, r)) => (Some(v), r),
-                None => (None, None),
-            };
+            let eff_mon_region = cfg
+                .hold_below
+                .as_ref()
+                .map(|hb| hb.region.offset(win_origin.0, win_origin.1));
+            let (val_img, rate_img, mon_img) =
+                match capture_hold_regions(eff_val_region, eff_rate_region, eff_mon_region) {
+                    Some((v, r, m)) => (Some(v), r, m),
+                    None => (None, None, None),
+                };
             let val_read = val_img.as_ref().map(|img| {
                 glyphs.read_number_trimmed(img, cfg.value_strip_prefix, cfg.value_strip_suffix)
             });
             let value = val_read.as_ref().and_then(|r| r.value);
             if window_relative && value.is_none() {
                 // Immediately refresh window origin on any unreadable frame so an accidental
-                // fullscreen toggle recovers on the very next 50 ms tick.
+                // fullscreen toggle recovers on the very next tick.
                 win_origin = active_window_origin();
                 last_origin_refresh = Instant::now();
             }
@@ -741,13 +745,11 @@ fn spawn_axis_hold_worker(
             if let (Some(ref hb), Some(ref mut tracker)) =
                 (&cfg.hold_below, &mut hold_below_tracker)
             {
-                let hb_val = capture_region(hb.region.offset(win_origin.0, win_origin.1))
-                    .ok()
-                    .and_then(|img| {
-                        glyphs
-                            .read_number_trimmed(&img, hb.strip_prefix, hb.strip_suffix)
-                            .value
-                    });
+                let hb_val = mon_img.as_ref().and_then(|img| {
+                    glyphs
+                        .read_number_trimmed(img, hb.strip_prefix, hb.strip_suffix)
+                        .value
+                });
                 hb_monitor_val = hb_val;
                 if climbing_off_deck {
                     tracker.below_since = None;

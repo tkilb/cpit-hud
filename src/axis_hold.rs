@@ -31,6 +31,7 @@ pub struct AxisHoldController {
     latched_target: Option<f32>,
     live_direct_rate: Option<f32>,
     rate_floor: Option<f32>,
+    level_off_capture: bool,
     armed: bool,
     last_value: Option<f32>,
     est_rate: f32,
@@ -49,6 +50,7 @@ impl AxisHoldController {
             latched_target: None,
             live_direct_rate: None,
             rate_floor: None,
+            level_off_capture: false,
             armed: false,
             last_value: None,
             est_rate: 0.0,
@@ -84,6 +86,7 @@ impl AxisHoldController {
             return;
         }
         self.live_direct_rate = Some(rate);
+        self.level_off_capture = false;
         if rate > 0.0 && !self.cfg.direct_rate {
             self.rate_floor = self.last_value;
         } else {
@@ -100,6 +103,7 @@ impl AxisHoldController {
     pub fn latch_current_value(&mut self) {
         self.live_direct_rate = None;
         self.rate_floor = None;
+        self.level_off_capture = self.cfg.target.is_none() && !self.cfg.direct_rate;
         if let Some(v) = self.last_value {
             self.active_target = v;
             self.latched_target = Some(v);
@@ -111,6 +115,7 @@ impl AxisHoldController {
     pub fn switch_source_target(&mut self, target: f32) {
         self.live_direct_rate = None;
         self.rate_floor = None;
+        self.level_off_capture = false;
         self.active_target = target;
         self.latched_target = Some(target);
         self.last_value = None;
@@ -121,6 +126,7 @@ impl AxisHoldController {
     pub fn switch_source_latch(&mut self) {
         self.live_direct_rate = None;
         self.rate_floor = None;
+        self.level_off_capture = self.cfg.target.is_none() && !self.cfg.direct_rate;
         self.latched_target = None;
         self.last_value = None;
     }
@@ -142,6 +148,8 @@ impl AxisHoldController {
             Some(t) => t,
             None => *self.latched_target.get_or_insert(v),
         };
+        self.level_off_capture =
+            self.cfg.target.is_none() && !self.cfg.direct_rate && self.live_direct_rate.is_none();
         self.armed = true;
         self.last_value = Some(v);
         if self.live_direct_rate.is_some_and(|r| r > 0.0) && !self.cfg.direct_rate {
@@ -158,6 +166,7 @@ impl AxisHoldController {
     /// Resets internal state and disarms the controller.
     pub fn disarm(&mut self) {
         self.armed = false;
+        self.level_off_capture = false;
         self.last_value = None;
         self.est_rate = 0.0;
         self.last_measured_rate = None;
@@ -247,9 +256,23 @@ impl AxisHoldController {
                 .unwrap_or(self.est_rate);
 
             // 4. Outer proportional flare curve: target_rate = clamp((target - v) * flare_gain, -max_neg, +max_pos).
-            let error = self.active_target - v;
-            let target_rate =
-                (error * self.cfg.flare_gain).clamp(-self.cfg.max_neg_rate, self.cfg.max_pos_rate);
+            // When latching from an active climb (`measured_rate > 0.5`), level off at 0 m/s and
+            // ride `active_target` up to the apex so we never plunge back down after leveling off.
+            let target_rate = if self.level_off_capture {
+                if measured_rate > 0.5 {
+                    self.active_target = v;
+                    self.latched_target = Some(v);
+                    0.0
+                } else {
+                    self.level_off_capture = false;
+                    let error = self.active_target - v;
+                    (error * self.cfg.flare_gain)
+                        .clamp(-self.cfg.max_neg_rate, self.cfg.max_pos_rate)
+                }
+            } else {
+                let error = self.active_target - v;
+                (error * self.cfg.flare_gain).clamp(-self.cfg.max_neg_rate, self.cfg.max_pos_rate)
+            };
 
             (measured_rate, target_rate - measured_rate)
         };
@@ -627,5 +650,26 @@ mod tests {
             below_floor > at_floor,
             "dipping below starting climb altitude should boost climb command ({below_floor} > {at_floor})"
         );
+    }
+
+    #[test]
+    fn latch_during_climb_captures_apex_without_pulling_back_down() {
+        let mut cfg = sample_cfg();
+        cfg.target = None;
+        cfg.arm_min = -5.0;
+        cfg.arm_max = 10_000.0;
+        cfg.disarm_above = None;
+
+        let mut ctrl = AxisHoldController::new(cfg);
+        // Engage hover while climbing at +8 m/s at 200m -> rides target up to apex (208m).
+        ctrl.try_arm(Some(200.0)).unwrap();
+        let _ = ctrl.step(Some(204.0), Some(6.0), 0.05);
+        assert!((ctrl.active_target() - 204.0).abs() < 1e-4);
+        let _ = ctrl.step(Some(208.0), Some(1.5), 0.05);
+        assert!((ctrl.active_target() - 208.0).abs() < 1e-4);
+        // Once VSI settles <= 0.5 m/s, freezes apex at 208m and does not drift upward further.
+        let _ = ctrl.step(Some(208.0), Some(0.2), 0.05);
+        let _ = ctrl.step(Some(212.0), Some(1.0), 0.05);
+        assert!((ctrl.active_target() - 208.0).abs() < 1e-4);
     }
 }
