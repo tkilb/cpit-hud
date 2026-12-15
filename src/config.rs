@@ -372,6 +372,9 @@ pub struct AxisHoldConfig {
     /// Inner rate-loop integral gain (`output_units / (rate_unit * s)`).
     #[serde(default = "default_ki")]
     pub ki: f32,
+    /// Optional inner rate-loop derivative (acceleration damping) gain (`output_units * s / rate_unit`).
+    #[serde(default)]
+    pub kd: f32,
     /// Lower normalized axis output clamp (in `-1.0..=1.0`, before `invert`).
     #[serde(default = "default_min_output")]
     pub min_output: f32,

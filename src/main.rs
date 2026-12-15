@@ -844,7 +844,26 @@ fn spawn_axis_hold_worker(
             }
 
             let step_value = if use_monitor_source {
-                hb_monitor_val
+                if hb_monitor_val.is_some() {
+                    if ctrl.is_direct_rate() {
+                        // Secondary monitor just came into range: switch cleanly back to tracking it.
+                        if let LiveModeCmd::MonitorTarget(t) = live_cmd {
+                            ctrl.switch_source_target(t);
+                        }
+                    }
+                    hb_monitor_val
+                } else if value.is_some() {
+                    // Secondary monitor is out of range (e.g. above radar altimeter ceiling),
+                    // while primary HUD is still readable: descend gently at -max_neg_rate
+                    // until the secondary monitor appears.
+                    if !ctrl.is_direct_rate() {
+                        ctrl.clear_jump_baseline();
+                    }
+                    ctrl.set_direct_rate(-cfg.max_neg_rate);
+                    value
+                } else {
+                    None
+                }
             } else {
                 value
             };
@@ -900,6 +919,9 @@ fn spawn_axis_hold_worker(
                                         .value
                                 });
                         if ctrl.try_arm(probe).is_ok() {
+                            if use_monitor_source {
+                                ctrl.clear_jump_baseline();
+                            }
                             eprintln!(
                                 "[cpit-hud] axis_hold '{name}' re-armed at {:?} -> holding {} on {}",
                                 probe,

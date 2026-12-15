@@ -34,6 +34,8 @@ pub struct AxisHoldController {
     armed: bool,
     last_value: Option<f32>,
     est_rate: f32,
+    last_measured_rate: Option<f32>,
+    est_accel: f32,
     integral: f32,
     bad_frames: u32,
 }
@@ -50,6 +52,8 @@ impl AxisHoldController {
             armed: false,
             last_value: None,
             est_rate: 0.0,
+            last_measured_rate: None,
+            est_accel: 0.0,
             integral: 0.0,
             bad_frames: 0,
         }
@@ -144,6 +148,8 @@ impl AxisHoldController {
             self.rate_floor = Some(v);
         }
         self.est_rate = 0.0;
+        self.last_measured_rate = None;
+        self.est_accel = 0.0;
         self.integral = 0.0;
         self.bad_frames = 0;
         Ok(())
@@ -154,6 +160,8 @@ impl AxisHoldController {
         self.armed = false;
         self.last_value = None;
         self.est_rate = 0.0;
+        self.last_measured_rate = None;
+        self.est_accel = 0.0;
         self.integral = 0.0;
         self.bad_frames = 0;
     }
@@ -212,7 +220,7 @@ impl AxisHoldController {
             self.latched_target = Some(v);
         }
 
-        let rate_err = if let Some(base_rate) = self.live_direct_rate {
+        let (measured_rate, rate_err) = if let Some(base_rate) = self.live_direct_rate {
             // Live direct rate-hold mode (e.g. from `mode_signals`): prefer `direct_rate` if available.
             let measured_rate = if self.cfg.direct_rate {
                 v
@@ -229,10 +237,10 @@ impl AxisHoldController {
             } else {
                 base_rate
             };
-            target_rate - measured_rate
+            (measured_rate, target_rate - measured_rate)
         } else if self.cfg.direct_rate {
             // Direct rate-hold mode: `value_region` already reports the controlled rate (e.g. VSI).
-            self.active_target - v
+            (v, self.active_target - v)
         } else {
             let measured_rate = direct_rate
                 .filter(|r| r.is_finite())
@@ -243,13 +251,21 @@ impl AxisHoldController {
             let target_rate =
                 (error * self.cfg.flare_gain).clamp(-self.cfg.max_neg_rate, self.cfg.max_pos_rate);
 
-            target_rate - measured_rate
+            (measured_rate, target_rate - measured_rate)
         };
 
-        // 5. Inner PI rate controller with conditional-integration anti-windup.
+        // Filtered derivative of measured rate (acceleration damping on measurement, no derivative kick).
+        if let Some(prev_rate) = self.last_measured_rate {
+            let raw_accel = (measured_rate - prev_rate) / dt;
+            self.est_accel = 0.40 * raw_accel + 0.60 * self.est_accel;
+        }
+        self.last_measured_rate = Some(measured_rate);
+
+        // 5. Inner PID rate controller with conditional-integration anti-windup.
         let p_term = self.cfg.kp * rate_err;
+        let d_term = -self.cfg.kd * self.est_accel;
         let candidate_integral = self.integral + rate_err * dt;
-        let unclamped = p_term + self.cfg.ki * candidate_integral;
+        let unclamped = p_term + d_term + self.cfg.ki * candidate_integral;
         let clamped = unclamped.clamp(self.cfg.min_output, self.cfg.max_output);
 
         let pushing_into_saturation = (clamped >= self.cfg.max_output && rate_err > 0.0)
@@ -316,6 +332,7 @@ mod tests {
             max_pos_rate: 18.0,
             kp: 0.015,
             ki: 0.015,
+            kd: 0.0,
             min_output: -0.15,
             max_output: 0.25,
             poll_hz: 20,
