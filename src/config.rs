@@ -248,6 +248,35 @@ pub enum ModeTarget {
     Keyword(ModeKeyword),
 }
 
+/// Optional stepped rate-encoder configuration on an `AxisHoldConfig`.
+///
+/// `minus_signal` / `plus_signal` step a live rate setpoint by `step` within `min..=max`.
+/// Stepping onto `0.0` transitions into `latch` (value-hold) mode.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RateStepConfig {
+    /// CPit `signal:<name>` whose rising edge decrements the rate by `step`.
+    pub minus_signal: String,
+    /// CPit `signal:<name>` whose rising edge increments the rate by `step`.
+    pub plus_signal: String,
+    /// Positive step size per click (e.g. `2.0`).
+    pub step: f32,
+    /// Minimum rate clamp (e.g. `-6.0`).
+    pub min: f32,
+    /// Maximum rate clamp (e.g. `6.0`).
+    pub max: f32,
+}
+
+/// Optional double-tap rule on a `mode_signals` trigger to target `hold_below.region` directly.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DoubleTapConfig {
+    /// CPit `signal:<name>` to watch for a double-tap (must also exist in `mode_signals`).
+    pub signal: String,
+    /// Maximum interval in milliseconds between two rising edges to count as a double-tap.
+    pub window_ms: u64,
+    /// Target value to hold on `hold_below.region` when double-tapped (e.g. `40.0`).
+    pub monitor_target: f32,
+}
+
 /// Generic closed-loop HUD numeric controller driving an additive CPit virtual axis offset.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AxisHoldConfig {
@@ -258,6 +287,12 @@ pub struct AxisHoldConfig {
     /// Rising edges arm (if off) or update the live target (if on) without ever toggling off; falling edges are ignored.
     #[serde(default)]
     pub mode_signals: BTreeMap<String, ModeTarget>,
+    /// Optional stepped rate encoder (`minus_signal` / `plus_signal`) for incremental rate selection.
+    #[serde(default)]
+    pub rate_steps: Option<RateStepConfig>,
+    /// Optional double-tap rule on a mode signal to target `hold_below.region` directly.
+    #[serde(default)]
+    pub double_tap: Option<DoubleTapConfig>,
     /// CPit virtual axis target (e.g. `joy_axis:ABS_Y`).
     pub axis: String,
     /// Invert output sign if positive axis values reduce the measured HUD value.
@@ -524,10 +559,42 @@ impl HudConfig {
         }
 
         for (name, hold) in &cfg.axis_holds {
-            if hold.signal.is_none() && hold.mode_signals.is_empty() {
+            if hold.signal.is_none() && hold.mode_signals.is_empty() && hold.rate_steps.is_none() {
                 return Err(format!(
-                    "axis_holds.{name}: must specify `signal` or non-empty `mode_signals`"
+                    "axis_holds.{name}: must specify `signal`, `mode_signals`, or `rate_steps`"
                 ));
+            }
+            if let Some(ref rs) = hold.rate_steps {
+                if !rs.step.is_finite() || rs.step <= 0.0 {
+                    return Err(format!(
+                        "axis_holds.{name}: rate_steps.step ({}) must be finite and > 0",
+                        rs.step
+                    ));
+                }
+                if !rs.min.is_finite() || !rs.max.is_finite() || rs.min >= rs.max {
+                    return Err(format!(
+                        "axis_holds.{name}: rate_steps.min ({}) must be < max ({})",
+                        rs.min, rs.max
+                    ));
+                }
+            }
+            if let Some(ref dt) = hold.double_tap {
+                if dt.window_ms < 50 || dt.window_ms > 2_000 {
+                    return Err(format!(
+                        "axis_holds.{name}: double_tap.window_ms ({}) must be in 50..=2000",
+                        dt.window_ms
+                    ));
+                }
+                if !dt.monitor_target.is_finite() {
+                    return Err(format!(
+                        "axis_holds.{name}: double_tap.monitor_target must be finite"
+                    ));
+                }
+                if hold.hold_below.is_none() {
+                    return Err(format!(
+                        "axis_holds.{name}: double_tap requires `hold_below` region to be configured"
+                    ));
+                }
             }
             for (sig, &mode) in &hold.mode_signals {
                 if let ModeTarget::Rate(val) = mode {

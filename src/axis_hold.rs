@@ -102,6 +102,30 @@ impl AxisHoldController {
         }
     }
 
+    /// Switches to holding a fixed `target` on a different measurement source (e.g. secondary
+    /// monitor region), clearing only the jump-guard baseline while preserving integrator trim.
+    pub fn switch_source_target(&mut self, target: f32) {
+        self.live_direct_rate = None;
+        self.rate_floor = None;
+        self.active_target = target;
+        self.latched_target = Some(target);
+        self.last_value = None;
+    }
+
+    /// Switches back to primary-source latched value-hold after using a secondary source,
+    /// clearing the jump-guard baseline and latching the next valid reading.
+    pub fn switch_source_latch(&mut self) {
+        self.live_direct_rate = None;
+        self.rate_floor = None;
+        self.latched_target = None;
+        self.last_value = None;
+    }
+
+    /// Clears only the jump-guard baseline (e.g. when returning from a secondary source to direct rate).
+    pub fn clear_jump_baseline(&mut self) {
+        self.last_value = None;
+    }
+
     /// Attempts to arm using the initial HUD `value` reading.
     pub fn try_arm(&mut self, value: Option<f32>) -> Result<(), &'static str> {
         let Some(v) = value else {
@@ -179,6 +203,15 @@ impl AxisHoldController {
         self.last_value = Some(v);
         self.bad_frames = 0;
 
+        // If `switch_source_latch` cleared `latched_target`, latch this first reading now.
+        if self.live_direct_rate.is_none()
+            && self.cfg.target.is_none()
+            && self.latched_target.is_none()
+        {
+            self.active_target = v;
+            self.latched_target = Some(v);
+        }
+
         let rate_err = if let Some(base_rate) = self.live_direct_rate {
             // Live direct rate-hold mode (e.g. from `mode_signals`): prefer `direct_rate` if available.
             let measured_rate = if self.cfg.direct_rate {
@@ -244,6 +277,8 @@ mod tests {
         AxisHoldConfig {
             signal: Some("sea_skimmer".into()),
             mode_signals: std::collections::BTreeMap::new(),
+            rate_steps: None,
+            double_tap: None,
             axis: "joy_axis:ABS_Y".into(),
             invert: false,
             direct_rate: false,

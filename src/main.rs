@@ -7,9 +7,9 @@ mod vision;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -345,11 +345,19 @@ fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Copy, Clone, Debug, PartialEq)]
+enum LiveModeCmd {
+    None,
+    Latch,
+    Rate(f32),
+    MonitorTarget(f32),
+}
+
 struct RunningAxisHold {
     stop_flag: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     use_alt_target: Arc<AtomicBool>,
-    live_target_bits: Arc<AtomicU32>,
+    live_mode: Arc<Mutex<LiveModeCmd>>,
     mode_gen: Arc<AtomicU64>,
     axis: String,
     handle: Option<thread::JoinHandle<()>>,
@@ -360,12 +368,10 @@ impl RunningAxisHold {
         self.alive.load(Ordering::SeqCst)
     }
 
-    fn set_live_mode(&self, mode: ModeTarget) {
-        let bits = match mode {
-            ModeTarget::Rate(r) => r.to_bits(),
-            ModeTarget::Keyword(ModeKeyword::Latch) => f32::INFINITY.to_bits(),
-        };
-        self.live_target_bits.store(bits, Ordering::SeqCst);
+    fn set_live_mode(&self, cmd: LiveModeCmd) {
+        if let Ok(mut guard) = self.live_mode.lock() {
+            *guard = cmd;
+        }
         self.mode_gen.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -501,7 +507,7 @@ fn spawn_axis_hold_worker(
     name: String,
     socket_path: PathBuf,
     cfg: AxisHoldConfig,
-    initial_mode: Option<ModeTarget>,
+    initial_mode: LiveModeCmd,
     glyphs: Arc<GlyphSet>,
     window_relative: bool,
     verbose: bool,
@@ -512,13 +518,8 @@ fn spawn_axis_hold_worker(
     let worker_alive = Arc::clone(&alive);
     let use_alt_target = Arc::new(AtomicBool::new(false));
     let worker_alt = Arc::clone(&use_alt_target);
-    let init_bits = match initial_mode {
-        Some(ModeTarget::Rate(r)) => r.to_bits(),
-        Some(ModeTarget::Keyword(ModeKeyword::Latch)) => f32::INFINITY.to_bits(),
-        None => f32::NAN.to_bits(),
-    };
-    let live_target_bits = Arc::new(AtomicU32::new(init_bits));
-    let worker_live_target = Arc::clone(&live_target_bits);
+    let live_mode = Arc::new(Mutex::new(initial_mode));
+    let worker_live_mode = Arc::clone(&live_mode);
     let mode_gen = Arc::new(AtomicU64::new(0));
     let worker_mode_gen = Arc::clone(&mode_gen);
     let axis = cfg.axis.clone();
@@ -527,8 +528,14 @@ fn spawn_axis_hold_worker(
         let _alive_guard = AliveGuard(worker_alive);
         let client = CpitClient::new(&socket_path);
         let mut ctrl = AxisHoldController::new(cfg.clone());
-        if let Some(ModeTarget::Rate(r)) = initial_mode {
-            ctrl.set_direct_rate(r);
+        let mut use_monitor_source = false;
+        match initial_mode {
+            LiveModeCmd::Rate(r) => ctrl.set_direct_rate(r),
+            LiveModeCmd::MonitorTarget(t) => {
+                use_monitor_source = true;
+                ctrl.switch_source_target(t);
+            }
+            LiveModeCmd::Latch | LiveModeCmd::None => {}
         }
         let period = Duration::from_secs_f64(1.0 / f64::from(cfg.poll_hz));
 
@@ -716,6 +723,20 @@ fn spawn_axis_hold_worker(
             let direct_rate = rate_read.as_ref().and_then(|r| r.value);
 
             // Optional secondary `hold_below` monitor check (idle latch + conditional floor).
+            // Skip idle-latch triggering when actively commanding a climb (`Rate(>0)`) or
+            // targeting a higher monitor setpoint (`MonitorTarget(>threshold)`), so lifting off
+            // from the ground never gets immediately cut back to idle.
+            let live_cmd_now = worker_live_mode
+                .lock()
+                .map(|g| *g)
+                .unwrap_or(LiveModeCmd::None);
+            let climbing_off_deck = match live_cmd_now {
+                LiveModeCmd::Rate(r) => r > 0.0,
+                LiveModeCmd::MonitorTarget(t) => {
+                    cfg.hold_below.as_ref().is_some_and(|hb| t > hb.threshold)
+                }
+                LiveModeCmd::Latch | LiveModeCmd::None => false,
+            };
             let mut hb_monitor_val = None;
             if let (Some(ref hb), Some(ref mut tracker)) =
                 (&cfg.hold_below, &mut hold_below_tracker)
@@ -728,7 +749,9 @@ fn spawn_axis_hold_worker(
                             .value
                     });
                 hb_monitor_val = hb_val;
-                if tracker.update(hb_val, Instant::now()) {
+                if climbing_off_deck {
+                    tracker.below_since = None;
+                } else if tracker.update(hb_val, Instant::now()) {
                     eprintln!(
                         "[cpit-hud] axis_hold '{name}' latching {} to {:+.2} (monitor {:?} <= {} for {} ms)",
                         cfg.axis, hb.latch_axis_value, hb_val, hb.threshold, hb.hold_ms
@@ -750,40 +773,66 @@ fn spawn_axis_hold_worker(
                 break;
             }
 
-            let live_t = f32::from_bits(worker_live_target.load(Ordering::SeqCst));
-            if live_t.is_infinite() {
-                // `latch` mode: only re-latch when transitioning from direct-rate or unlatching
-                // from `hold_below` (repeat presses while already latched are idempotent).
-                if mode_changed && (ctrl.is_direct_rate() || just_unlatched) {
-                    ctrl.latch_current_value();
-                    if let Some(ref mut tracker) = hold_below_tracker {
-                        tracker.reset_floor();
+            let live_cmd = live_cmd_now;
+            match live_cmd {
+                LiveModeCmd::Latch => {
+                    if mode_changed
+                        && (ctrl.is_direct_rate() || use_monitor_source || just_unlatched)
+                    {
+                        if use_monitor_source {
+                            use_monitor_source = false;
+                            ctrl.switch_source_latch();
+                            eprintln!("[cpit-hud] axis_hold '{name}' returning to latched value");
+                        } else {
+                            ctrl.latch_current_value();
+                            eprintln!(
+                                "[cpit-hud] axis_hold '{name}' latched value -> {:.1}",
+                                ctrl.active_target()
+                            );
+                        }
+                        if let Some(ref mut tracker) = hold_below_tracker {
+                            tracker.reset_floor();
+                        }
                     }
-                    eprintln!(
-                        "[cpit-hud] axis_hold '{name}' latched value -> {:.1}",
-                        ctrl.active_target()
-                    );
                 }
-            } else if live_t.is_finite() {
-                if mode_changed {
-                    if let Some(ref mut tracker) = hold_below_tracker {
-                        tracker.reset_floor();
+                LiveModeCmd::Rate(r) => {
+                    if mode_changed {
+                        if use_monitor_source {
+                            use_monitor_source = false;
+                            ctrl.clear_jump_baseline();
+                        }
+                        if let Some(ref mut tracker) = hold_below_tracker {
+                            tracker.reset_floor();
+                        }
+                    }
+                    ctrl.set_direct_rate(r);
+                }
+                LiveModeCmd::MonitorTarget(t) => {
+                    if mode_changed || !use_monitor_source {
+                        use_monitor_source = true;
+                        ctrl.switch_source_target(t);
+                        if let Some(ref mut tracker) = hold_below_tracker {
+                            tracker.reset_floor();
+                        }
+                        eprintln!("[cpit-hud] axis_hold '{name}' monitor target -> {t:.1}");
                     }
                 }
-                ctrl.set_direct_rate(live_t);
-            } else if let Some(alt_t) = cfg.alt_target {
-                let base_t = cfg.target.unwrap_or_else(|| ctrl.active_target());
-                let active_target = if worker_alt.load(Ordering::Relaxed) {
-                    alt_t
-                } else {
-                    base_t
-                };
-                ctrl.set_target(active_target);
+                LiveModeCmd::None => {
+                    if let Some(alt_t) = cfg.alt_target {
+                        let base_t = cfg.target.unwrap_or_else(|| ctrl.active_target());
+                        let active_target = if worker_alt.load(Ordering::Relaxed) {
+                            alt_t
+                        } else {
+                            base_t
+                        };
+                        ctrl.set_target(active_target);
+                    }
+                }
             }
 
-            // Conditional floor guard: in value-hold (`!is_direct_rate`), if the secondary
-            // monitor drops below `min_floor` (when armed >= `min_floor`), raise target to clear it.
-            if !ctrl.is_direct_rate() {
+            // Conditional floor guard: in primary value-hold (`!is_direct_rate && !use_monitor_source`),
+            // if the secondary monitor drops below `min_floor`, raise target to clear it.
+            if !ctrl.is_direct_rate() && !use_monitor_source {
                 if let (Some(ref mut tracker), Some(cur_val)) = (&mut hold_below_tracker, value) {
                     if let Some(deficit) = tracker.check_floor_deficit(hb_monitor_val) {
                         let floor_target = cur_val + deficit;
@@ -794,7 +843,12 @@ fn spawn_axis_hold_worker(
                 }
             }
 
-            let outcome = ctrl.step(value, direct_rate, dt_s);
+            let step_value = if use_monitor_source {
+                hb_monitor_val
+            } else {
+                value
+            };
+            let outcome = ctrl.step(step_value, direct_rate, dt_s);
             if verbose {
                 let outcome_str = match &outcome {
                     StepOutcome::Command { offset, .. } => format!("offset={offset:+.4}"),
@@ -881,7 +935,7 @@ fn spawn_axis_hold_worker(
         stop_flag,
         alive,
         use_alt_target,
-        live_target_bits,
+        live_mode,
         mode_gen,
         axis,
         handle: Some(handle),
@@ -902,6 +956,8 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
     let mut signal_to_hold: BTreeMap<String, String> = BTreeMap::new();
     // Map idempotent mode signal -> (controller name, ModeTarget)
     let mut mode_signal_to_hold: BTreeMap<String, (String, ModeTarget)> = BTreeMap::new();
+    // Map stepped rate signal -> (controller name, signed step delta)
+    let mut step_signal_to_hold: BTreeMap<String, (String, f32)> = BTreeMap::new();
     // Map alt-target toggle signal -> controller name
     let mut alt_signal_to_hold: BTreeMap<String, String> = BTreeMap::new();
     // Map external disarm signal -> list of controller names
@@ -919,6 +975,10 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
         }
         for (mode_sig, &target_val) in &hold.mode_signals {
             mode_signal_to_hold.insert(mode_sig.clone(), (name.clone(), target_val));
+        }
+        if let Some(ref rs) = hold.rate_steps {
+            step_signal_to_hold.insert(rs.minus_signal.clone(), (name.clone(), -rs.step));
+            step_signal_to_hold.insert(rs.plus_signal.clone(), (name.clone(), rs.step));
         }
         if let Some(ref alt_sig) = hold.alt_target_signal {
             alt_signal_to_hold.insert(alt_sig.clone(), name.clone());
@@ -954,6 +1014,8 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
     });
 
     let mut active_holds: BTreeMap<String, RunningAxisHold> = BTreeMap::new();
+    let mut step_rates: BTreeMap<String, f32> = BTreeMap::new();
+    let mut last_double_tap: BTreeMap<String, Instant> = BTreeMap::new();
 
     loop {
         let snap: TelemetrySnapshot = match read_frame(&mut stream) {
@@ -1020,7 +1082,7 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
                         hold_name.clone(),
                         socket_path.to_path_buf(),
                         hold_cfg.clone(),
-                        None,
+                        LiveModeCmd::None,
                         Arc::clone(glyphs),
                         cfg.window_relative,
                         verbose,
@@ -1033,21 +1095,70 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
         }
 
         // 2b. Idempotent multi-mode `axis_holds` signal handling (rising edge arms or sets target,
-        // never toggles off; falling edge is ignored).
+        // with optional double-tap -> `MonitorTarget`; never toggles off; falling edge ignored).
         if active {
+            let mut dispatch_mode: Option<(String, LiveModeCmd)> = None;
+
             if let Some((hold_name, mode_target)) = mode_signal_to_hold.get(&name) {
+                step_rates.insert(hold_name.clone(), 0.0);
+                let mut cmd = match *mode_target {
+                    ModeTarget::Keyword(ModeKeyword::Latch) => LiveModeCmd::Latch,
+                    ModeTarget::Rate(r) => LiveModeCmd::Rate(r),
+                };
+                if let Some((hold_cfg, _)) = hold_by_name.get(hold_name) {
+                    if let Some(ref dt) = hold_cfg.double_tap {
+                        if dt.signal == name {
+                            let now = Instant::now();
+                            let is_double = last_double_tap.get(hold_name).is_some_and(|prev| {
+                                now.duration_since(*prev) <= Duration::from_millis(dt.window_ms)
+                            });
+                            if is_double {
+                                last_double_tap.remove(hold_name);
+                                cmd = LiveModeCmd::MonitorTarget(dt.monitor_target);
+                            } else {
+                                last_double_tap.insert(hold_name.clone(), now);
+                            }
+                        }
+                    }
+                }
+                dispatch_mode = Some((hold_name.clone(), cmd));
+            } else if let Some((hold_name, step_delta)) = step_signal_to_hold.get(&name) {
+                last_double_tap.remove(hold_name);
+                if let Some((hold_cfg, _)) = hold_by_name.get(hold_name) {
+                    if let Some(ref rs) = hold_cfg.rate_steps {
+                        let already_running = active_holds
+                            .get(hold_name)
+                            .is_some_and(RunningAxisHold::is_alive);
+                        let base_rate = if already_running {
+                            *step_rates.get(hold_name).unwrap_or(&0.0)
+                        } else {
+                            0.0
+                        };
+                        let next_rate = (base_rate + *step_delta).clamp(rs.min, rs.max);
+                        step_rates.insert(hold_name.clone(), next_rate);
+                        let cmd = if next_rate.abs() < 1e-3 {
+                            LiveModeCmd::Latch
+                        } else {
+                            LiveModeCmd::Rate(next_rate)
+                        };
+                        dispatch_mode = Some((hold_name.clone(), cmd));
+                    }
+                }
+            }
+
+            if let Some((hold_name, cmd)) = dispatch_mode {
                 let already_running = active_holds
-                    .get(hold_name)
+                    .get(&hold_name)
                     .is_some_and(RunningAxisHold::is_alive);
                 if already_running {
-                    if let Some(running) = active_holds.get(hold_name) {
-                        running.set_live_mode(*mode_target);
+                    if let Some(running) = active_holds.get(&hold_name) {
+                        running.set_live_mode(cmd);
                         eprintln!(
-                            "[cpit-hud] axis_hold '{hold_name}' mode -> {mode_target:?} (via '{name}')"
+                            "[cpit-hud] axis_hold '{hold_name}' mode -> {cmd:?} (via '{name}')"
                         );
                     }
-                } else if let Some((hold_cfg, glyphs)) = hold_by_name.get(hold_name) {
-                    if let Some(mut dead) = active_holds.remove(hold_name) {
+                } else if let Some((hold_cfg, glyphs)) = hold_by_name.get(&hold_name) {
+                    if let Some(mut dead) = active_holds.remove(&hold_name) {
                         dead.stop_and_zero(&client);
                     }
                     let mut cfg_for_mode = hold_cfg.clone();
@@ -1056,12 +1167,12 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
                         hold_name.clone(),
                         socket_path.to_path_buf(),
                         cfg_for_mode,
-                        Some(*mode_target),
+                        cmd,
                         Arc::clone(glyphs),
                         cfg.window_relative,
                         verbose,
                     );
-                    active_holds.insert(hold_name.clone(), running);
+                    active_holds.insert(hold_name, running);
                 }
             }
 
