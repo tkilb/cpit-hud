@@ -140,17 +140,23 @@ impl AxisHoldController {
         self.last_value = Some(v);
         self.bad_frames = 0;
 
-        let measured_rate = direct_rate
-            .filter(|r| r.is_finite())
-            .unwrap_or(self.est_rate);
+        let rate_err = if self.cfg.direct_rate {
+            // Direct rate-hold mode: `value_region` already reports the controlled rate (e.g. VSI).
+            self.active_target - v
+        } else {
+            let measured_rate = direct_rate
+                .filter(|r| r.is_finite())
+                .unwrap_or(self.est_rate);
 
-        // 4. Outer proportional flare curve: target_rate = clamp((target - v) * flare_gain, -max_neg, +max_pos).
-        let error = self.active_target - v;
-        let target_rate =
-            (error * self.cfg.flare_gain).clamp(-self.cfg.max_neg_rate, self.cfg.max_pos_rate);
+            // 4. Outer proportional flare curve: target_rate = clamp((target - v) * flare_gain, -max_neg, +max_pos).
+            let error = self.active_target - v;
+            let target_rate =
+                (error * self.cfg.flare_gain).clamp(-self.cfg.max_neg_rate, self.cfg.max_pos_rate);
+
+            target_rate - measured_rate
+        };
 
         // 5. Inner PI rate controller with conditional-integration anti-windup.
-        let rate_err = target_rate - measured_rate;
         let p_term = self.cfg.kp * rate_err;
         let candidate_integral = self.integral + rate_err * dt;
         let unclamped = p_term + self.cfg.ki * candidate_integral;
@@ -179,9 +185,11 @@ mod tests {
 
     fn sample_cfg() -> AxisHoldConfig {
         AxisHoldConfig {
-            signal: "sea_skimmer".into(),
+            signal: Some("sea_skimmer".into()),
+            mode_signals: std::collections::BTreeMap::new(),
             axis: "joy_axis:ABS_Y".into(),
             invert: false,
+            direct_rate: false,
             value_region: Region {
                 x: 0,
                 y: 0,
@@ -208,6 +216,8 @@ mod tests {
             arm_min: 2.0,
             arm_max: 100.0,
             disarm_above: Some(150.0),
+            arm_axis_max: None,
+            disarm_axis_delta: None,
             flare_gain: 0.30,
             max_neg_rate: 12.0,
             max_pos_rate: 18.0,
@@ -404,5 +414,50 @@ mod tests {
         assert_eq!(ctrl.step(None, None, 0.05), StepOutcome::Occluded);
         ctrl.try_arm(Some(3520.0)).unwrap();
         assert!((ctrl.active_target() - 3500.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn direct_rate_mode_holds_zero_and_tracks_live_rate_targets() {
+        let mut cfg = sample_cfg();
+        cfg.direct_rate = true;
+        cfg.rate_region = None;
+        cfg.target = Some(0.0);
+        cfg.arm_min = -50.0;
+        cfg.arm_max = 50.0;
+        cfg.disarm_above = None;
+        cfg.kp = 0.05;
+        cfg.ki = 0.03;
+        cfg.min_output = -0.60;
+        cfg.max_output = 0.60;
+
+        let mut ctrl = AxisHoldController::new(cfg);
+        ctrl.try_arm(Some(-3.0)).unwrap();
+
+        // Simple vertical velocity plant: dv/dt = 8.0 * throttle_offset - 0.5 * v.
+        let mut vsi = -3.0_f32;
+        let dt = 0.05_f32;
+        for _ in 0..240 {
+            let StepOutcome::Command { offset, .. } = ctrl.step(Some(vsi), None, dt) else {
+                panic!("expected Command in direct_rate hover");
+            };
+            vsi += (8.0 * offset - 0.5 * vsi) * dt;
+        }
+        assert!(
+            vsi.abs() < 0.15,
+            "expected VSI to settle near 0.0 m/s, got {vsi:.2}"
+        );
+
+        // Switch live target to -2.0 m/s without disarming.
+        ctrl.set_target(-2.0);
+        for _ in 0..240 {
+            let StepOutcome::Command { offset, .. } = ctrl.step(Some(vsi), None, dt) else {
+                panic!("expected Command during -2.0 m/s descent");
+            };
+            vsi += (8.0 * offset - 0.5 * vsi) * dt;
+        }
+        assert!(
+            (vsi - (-2.0)).abs() < 0.2,
+            "expected VSI to settle near -2.0 m/s, got {vsi:.2}"
+        );
     }
 }

@@ -202,13 +202,21 @@ const fn default_max_wait_ms() -> u64 {
 /// Generic closed-loop HUD numeric controller driving an additive CPit virtual axis offset.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AxisHoldConfig {
-    /// CPit `signal:<name>` that arms/runs this controller while active and disarms on off.
-    pub signal: String,
+    /// Optional CPit `signal:<name>` that arms/runs this controller while active and disarms on off.
+    #[serde(default)]
+    pub signal: Option<String>,
+    /// Optional map of `<cpit_signal_name> -> <target_value>` for idempotent multi-mode arming/switching.
+    /// Rising edges arm (if off) or update the live target (if on) without ever toggling off; falling edges are ignored.
+    #[serde(default)]
+    pub mode_signals: BTreeMap<String, f32>,
     /// CPit virtual axis target (e.g. `joy_axis:ABS_Y`).
     pub axis: String,
     /// Invert output sign if positive axis values reduce the measured HUD value.
     #[serde(default)]
     pub invert: bool,
+    /// When `true`, `value_region` directly measures the controlled rate (bypassing the outer flare curve).
+    #[serde(default)]
+    pub direct_rate: bool,
     /// Primary HUD numeric region (e.g. integer altimeter).
     pub value_region: Region,
     /// Optional number of leading non-numeric spans to strip from `value_region` (e.g. `2` for `R[15m]`).
@@ -254,6 +262,13 @@ pub struct AxisHoldConfig {
     /// Optional upper safety ceiling: auto-disarms if exceeded while active.
     #[serde(default)]
     pub disarm_above: Option<f32>,
+    /// Optional maximum physical/base axis value (`-1.0..=1.0`, queried from CPit) allowed to arm.
+    #[serde(default)]
+    pub arm_axis_max: Option<f32>,
+    /// Optional maximum physical/base axis movement (`0.0..=2.0` normalized units) from the armed
+    /// position before immediately hard-disarming and zeroing the axis with no auto-rearm.
+    #[serde(default)]
+    pub disarm_axis_delta: Option<f32>,
     /// Proportional flare gain (`target_rate = clamp((target - value) * flare_gain, -max_neg_rate, max_pos_rate)`).
     #[serde(default = "default_flare_gain")]
     pub flare_gain: f32,
@@ -456,6 +471,32 @@ impl HudConfig {
         }
 
         for (name, hold) in &cfg.axis_holds {
+            if hold.signal.is_none() && hold.mode_signals.is_empty() {
+                return Err(format!(
+                    "axis_holds.{name}: must specify `signal` or non-empty `mode_signals`"
+                ));
+            }
+            for (sig, &val) in &hold.mode_signals {
+                if !val.is_finite() {
+                    return Err(format!(
+                        "axis_holds.{name}: mode_signals.{sig} target must be finite"
+                    ));
+                }
+            }
+            if let Some(max_ax) = hold.arm_axis_max {
+                if !max_ax.is_finite() || !(-1.0..=1.0).contains(&max_ax) {
+                    return Err(format!(
+                        "axis_holds.{name}: arm_axis_max ({max_ax}) must be in -1.0..=1.0"
+                    ));
+                }
+            }
+            if let Some(delta) = hold.disarm_axis_delta {
+                if !delta.is_finite() || delta <= 0.0 || delta > 2.0 {
+                    return Err(format!(
+                        "axis_holds.{name}: disarm_axis_delta ({delta}) must be in (0.0, 2.0]"
+                    ));
+                }
+            }
             if hold.arm_min > hold.arm_max {
                 return Err(format!(
                     "axis_holds.{name}: arm_min ({}) must be <= arm_max ({})",
@@ -585,5 +626,77 @@ signals:
         assert!(load_yaml(&base("      state: state_a\n      poll_ms: 10")).is_err());
         assert!(load_yaml(&base("      state: state_a\n      confirm_checks: 0")).is_err());
         assert!(load_yaml(&base("      state: state_a\n      max_wait_ms: 0")).is_err());
+    }
+
+    #[test]
+    fn validates_mode_signals_and_axis_guards() {
+        let valid = load_yaml(
+            r#"
+axis_holds:
+  rate_assist:
+    mode_signals:
+      rate_zero: 0.0
+      rate_down: -2.0
+      rate_up: 2.0
+    axis: joy_axis:ABS_THROTTLE
+    direct_rate: true
+    value_region: { x: 10, y: 10, w: 100, h: 20 }
+    glyphs_dir: digits
+    arm_min: -50.0
+    arm_max: 50.0
+    arm_axis_max: 0.80
+    disarm_axis_delta: 0.10
+"#,
+        )
+        .expect("valid mode_signals config");
+        let hold = &valid.axis_holds["rate_assist"];
+        assert!(hold.direct_rate);
+        assert_eq!(hold.mode_signals.len(), 3);
+        assert_eq!(hold.arm_axis_max, Some(0.80));
+        assert_eq!(hold.disarm_axis_delta, Some(0.10));
+
+        // Reject missing both `signal` and `mode_signals`.
+        assert!(load_yaml(
+            r#"
+axis_holds:
+  broken:
+    axis: joy_axis:ABS_THROTTLE
+    value_region: { x: 10, y: 10, w: 100, h: 20 }
+    glyphs_dir: digits
+    arm_min: -50.0
+    arm_max: 50.0
+"#,
+        )
+        .is_err());
+
+        // Reject out-of-range arm_axis_max / disarm_axis_delta.
+        assert!(load_yaml(
+            r#"
+axis_holds:
+  broken:
+    mode_signals: { a: 0.0 }
+    axis: joy_axis:ABS_THROTTLE
+    value_region: { x: 10, y: 10, w: 100, h: 20 }
+    glyphs_dir: digits
+    arm_min: -50.0
+    arm_max: 50.0
+    arm_axis_max: 1.5
+"#,
+        )
+        .is_err());
+        assert!(load_yaml(
+            r#"
+axis_holds:
+  broken:
+    mode_signals: { a: 0.0 }
+    axis: joy_axis:ABS_THROTTLE
+    value_region: { x: 10, y: 10, w: 100, h: 20 }
+    glyphs_dir: digits
+    arm_min: -50.0
+    arm_max: 50.0
+    disarm_axis_delta: 0.0
+"#,
+        )
+        .is_err());
     }
 }

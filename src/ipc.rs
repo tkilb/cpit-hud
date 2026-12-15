@@ -37,6 +37,9 @@ pub enum IpcRequest {
         offset: f32,
         ttl_ms: u32,
     },
+    GetAxis {
+        target: String,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -47,6 +50,9 @@ pub enum IpcResponse {
         version: String,
     },
     Ok {},
+    AxisValue {
+        value: f32,
+    },
     Error {
         message: String,
     },
@@ -195,6 +201,17 @@ impl CpitClient {
             Ok(IpcResponse::Ok { .. }) => Ok(()),
             Ok(IpcResponse::Error { message }) => Err(message),
             Ok(other) => Err(format!("unexpected axis_offset response: {other:?}")),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn get_axis(&self, target: &str) -> Result<f32, String> {
+        match self.send(&IpcRequest::GetAxis {
+            target: target.to_string(),
+        }) {
+            Ok(IpcResponse::AxisValue { value }) => Ok(value),
+            Ok(IpcResponse::Error { message }) => Err(message),
+            Ok(other) => Err(format!("unexpected get_axis response: {other:?}")),
             Err(e) => Err(e.to_string()),
         }
     }

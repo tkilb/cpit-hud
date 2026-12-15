@@ -7,7 +7,7 @@ mod vision;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -324,18 +324,37 @@ fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
 
 struct RunningAxisHold {
     stop_flag: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
     use_alt_target: Arc<AtomicBool>,
+    live_target_bits: Arc<AtomicU32>,
     axis: String,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl RunningAxisHold {
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    fn set_live_target(&self, target: f32) {
+        self.live_target_bits
+            .store(target.to_bits(), Ordering::SeqCst);
+    }
+
     fn stop_and_zero(&mut self, client: &CpitClient) {
         self.stop_flag.store(true, Ordering::SeqCst);
         let _ = client.axis_offset(&self.axis, 0.0, 0);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+    }
+}
+
+struct AliveGuard(Arc<AtomicBool>);
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -393,14 +412,46 @@ fn spawn_axis_hold_worker(
 ) -> RunningAxisHold {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let worker_stop = Arc::clone(&stop_flag);
+    let alive = Arc::new(AtomicBool::new(true));
+    let worker_alive = Arc::clone(&alive);
     let use_alt_target = Arc::new(AtomicBool::new(false));
     let worker_alt = Arc::clone(&use_alt_target);
+    let live_target_bits = Arc::new(AtomicU32::new(f32::NAN.to_bits()));
+    let worker_live_target = Arc::clone(&live_target_bits);
     let axis = cfg.axis.clone();
 
     let handle = thread::spawn(move || {
+        let _alive_guard = AliveGuard(worker_alive);
         let client = CpitClient::new(&socket_path);
         let mut ctrl = AxisHoldController::new(cfg.clone());
         let period = Duration::from_secs_f64(1.0 / f64::from(cfg.poll_hz));
+
+        // Optional physical/base axis arming gate & initial position latch for breakout detection.
+        let armed_base_axis = if cfg.arm_axis_max.is_some() || cfg.disarm_axis_delta.is_some() {
+            match client.get_axis(&cfg.axis) {
+                Ok(base_val) => {
+                    if let Some(max_val) = cfg.arm_axis_max {
+                        if base_val > max_val {
+                            eprintln!(
+                                "[cpit-hud] axis_hold '{name}' refused to arm: base {}={base_val:+.3} > arm_axis_max {max_val:+.3}",
+                                cfg.axis
+                            );
+                            return;
+                        }
+                    }
+                    Some(base_val)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[cpit-hud] axis_hold '{name}' refused to arm: failed to query {}: {e}",
+                        cfg.axis
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
 
         // Initial arming check against value_region, retrying briefly if the HUD
         // is momentarily unreadable (e.g. a HUD element crossing the digits).
@@ -490,7 +541,32 @@ fn spawn_axis_hold_worker(
                 break;
             }
 
-            if let Some(alt_t) = cfg.alt_target {
+            // Optional relative physical/base axis movement breakout (hard-disarm, no auto-rearm).
+            if let (Some(delta_lim), Some(armed_base)) = (cfg.disarm_axis_delta, armed_base_axis) {
+                match client.get_axis(&cfg.axis) {
+                    Ok(cur_base) if (cur_base - armed_base).abs() >= delta_lim => {
+                        eprintln!(
+                            "[cpit-hud] axis_hold '{name}' disarmed by {} movement ({armed_base:+.3} -> {cur_base:+.3}, delta {:.3} >= {delta_lim:.3})",
+                            cfg.axis,
+                            (cur_base - armed_base).abs()
+                        );
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        eprintln!(
+                            "[cpit-hud] axis_hold '{name}' disarmed: failed to query {}: {e}",
+                            cfg.axis
+                        );
+                        break;
+                    }
+                }
+            }
+
+            let live_t = f32::from_bits(worker_live_target.load(Ordering::SeqCst));
+            if live_t.is_finite() {
+                ctrl.set_target(live_t);
+            } else if let Some(alt_t) = cfg.alt_target {
                 let base_t = cfg.target.unwrap_or_else(|| ctrl.active_target());
                 let active_target = if worker_alt.load(Ordering::Relaxed) {
                     alt_t
@@ -585,7 +661,9 @@ fn spawn_axis_hold_worker(
 
     RunningAxisHold {
         stop_flag,
+        alive,
         use_alt_target,
+        live_target_bits,
         axis,
         handle: Some(handle),
     }
@@ -599,9 +677,17 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
         None
     };
 
-    let mut hold_defs: BTreeMap<String, (String, AxisHoldConfig, Arc<GlyphSet>)> = BTreeMap::new();
-    let mut alt_signal_to_primary: BTreeMap<String, String> = BTreeMap::new();
-    let mut disarm_signal_to_primaries: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Map controller name -> (AxisHoldConfig, GlyphSet)
+    let mut hold_by_name: BTreeMap<String, (AxisHoldConfig, Arc<GlyphSet>)> = BTreeMap::new();
+    // Map primary hold/toggle signal -> controller name
+    let mut signal_to_hold: BTreeMap<String, String> = BTreeMap::new();
+    // Map idempotent mode signal -> (controller name, target value)
+    let mut mode_signal_to_hold: BTreeMap<String, (String, f32)> = BTreeMap::new();
+    // Map alt-target toggle signal -> controller name
+    let mut alt_signal_to_hold: BTreeMap<String, String> = BTreeMap::new();
+    // Map external disarm signal -> list of controller names
+    let mut disarm_signal_to_holds: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
     for (name, hold) in &cfg.axis_holds {
         let mask = hold.mask.unwrap_or(cfg.mask);
         let glyphs = Arc::new(GlyphSet::load_dir(
@@ -609,16 +695,22 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
             mask,
             hold.min_glyph_score,
         )?);
+        if let Some(ref sig) = hold.signal {
+            signal_to_hold.insert(sig.clone(), name.clone());
+        }
+        for (mode_sig, &target_val) in &hold.mode_signals {
+            mode_signal_to_hold.insert(mode_sig.clone(), (name.clone(), target_val));
+        }
         if let Some(ref alt_sig) = hold.alt_target_signal {
-            alt_signal_to_primary.insert(alt_sig.clone(), hold.signal.clone());
+            alt_signal_to_hold.insert(alt_sig.clone(), name.clone());
         }
         for disarm_sig in &hold.disarm_signals {
-            disarm_signal_to_primaries
+            disarm_signal_to_holds
                 .entry(disarm_sig.clone())
                 .or_default()
-                .push(hold.signal.clone());
+                .push(name.clone());
         }
-        hold_defs.insert(hold.signal.clone(), (name.clone(), hold.clone(), glyphs));
+        hold_by_name.insert(name.clone(), (hold.clone(), glyphs));
     }
 
     let client = CpitClient::new(socket_path);
@@ -631,7 +723,7 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
     eprintln!(
         "[cpit-hud] connected to cpit v{cpit_ver} (protocol v{proto_ver}), watching {} state signal(s) and {} axis_hold(s)",
         cfg.signals.len(),
-        hold_defs.len()
+        hold_by_name.len()
     );
 
     let mut stream = client
@@ -698,50 +790,81 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
             }
         }
 
-        // 2. Closed-loop `axis_holds` signal handling.
-        if let Some((hold_name, hold_cfg, glyphs)) = hold_defs.get(&name) {
-            if active {
-                if let Some(mut existing) = active_holds.remove(&name) {
+        // 2. Closed-loop `axis_holds` primary signal handling (active = arm, inactive = disarm).
+        if let Some(hold_name) = signal_to_hold.get(&name) {
+            if let Some((hold_cfg, glyphs)) = hold_by_name.get(hold_name) {
+                if active {
+                    if let Some(mut existing) = active_holds.remove(hold_name) {
+                        existing.stop_and_zero(&client);
+                    }
+                    let running = spawn_axis_hold_worker(
+                        hold_name.clone(),
+                        socket_path.to_path_buf(),
+                        hold_cfg.clone(),
+                        Arc::clone(glyphs),
+                        cfg.window_relative,
+                        verbose,
+                    );
+                    active_holds.insert(hold_name.clone(), running);
+                } else if let Some(mut existing) = active_holds.remove(hold_name) {
                     existing.stop_and_zero(&client);
                 }
-                let running = spawn_axis_hold_worker(
-                    hold_name.clone(),
-                    socket_path.to_path_buf(),
-                    hold_cfg.clone(),
-                    Arc::clone(glyphs),
-                    cfg.window_relative,
-                    verbose,
-                );
-                active_holds.insert(name.clone(), running);
-            } else if let Some(mut existing) = active_holds.remove(&name) {
-                existing.stop_and_zero(&client);
             }
         }
 
-        // 3. Optional secondary target toggle signal for an active `axis_hold`.
+        // 2b. Idempotent multi-mode `axis_holds` signal handling (rising edge arms or sets target,
+        // never toggles off; falling edge is ignored).
         if active {
-            if let Some(primary_sig) = alt_signal_to_primary.get(&name) {
-                if let (Some(running), Some((hold_name, hold_cfg, _))) =
-                    (active_holds.get(primary_sig), hold_defs.get(primary_sig))
+            if let Some((hold_name, mode_target)) = mode_signal_to_hold.get(&name) {
+                let already_running = active_holds
+                    .get(hold_name)
+                    .is_some_and(RunningAxisHold::is_alive);
+                if already_running {
+                    if let Some(running) = active_holds.get(hold_name) {
+                        running.set_live_target(*mode_target);
+                        eprintln!(
+                            "[cpit-hud] axis_hold '{hold_name}' mode -> {mode_target:+.1} (via '{name}')"
+                        );
+                    }
+                } else if let Some((hold_cfg, glyphs)) = hold_by_name.get(hold_name) {
+                    if let Some(mut dead) = active_holds.remove(hold_name) {
+                        dead.stop_and_zero(&client);
+                    }
+                    let mut cfg_with_target = hold_cfg.clone();
+                    cfg_with_target.target = Some(*mode_target);
+                    let running = spawn_axis_hold_worker(
+                        hold_name.clone(),
+                        socket_path.to_path_buf(),
+                        cfg_with_target,
+                        Arc::clone(glyphs),
+                        cfg.window_relative,
+                        verbose,
+                    );
+                    active_holds.insert(hold_name.clone(), running);
+                }
+            }
+
+            // 3. Optional secondary target toggle signal for an active `axis_hold`.
+            if let Some(hold_name) = alt_signal_to_hold.get(&name) {
+                if let (Some(running), Some((hold_cfg, _))) =
+                    (active_holds.get(hold_name), hold_by_name.get(hold_name))
                 {
-                    let was_alt = running.use_alt_target.fetch_xor(true, Ordering::SeqCst);
-                    let new_target = if !was_alt {
-                        hold_cfg.alt_target
-                    } else {
-                        hold_cfg.target
-                    };
-                    eprintln!("[cpit-hud] axis_hold '{hold_name}' target -> {new_target:?}");
+                    if running.is_alive() {
+                        let was_alt = running.use_alt_target.fetch_xor(true, Ordering::SeqCst);
+                        let new_target = if !was_alt {
+                            hold_cfg.alt_target
+                        } else {
+                            hold_cfg.target
+                        };
+                        eprintln!("[cpit-hud] axis_hold '{hold_name}' target -> {new_target:?}");
+                    }
                 }
             }
 
             // 4. Optional external hard-disarm signals (e.g. stick breakout override).
-            if let Some(primaries) = disarm_signal_to_primaries.get(&name) {
-                for primary_sig in primaries {
-                    if let Some(mut running) = active_holds.remove(primary_sig) {
-                        let hold_name = hold_defs
-                            .get(primary_sig)
-                            .map(|(n, _, _)| n.as_str())
-                            .unwrap_or(primary_sig.as_str());
+            if let Some(hold_names) = disarm_signal_to_holds.get(&name) {
+                for hold_name in hold_names {
+                    if let Some(mut running) = active_holds.remove(hold_name) {
                         running.stop_and_zero(&client);
                         eprintln!(
                             "[cpit-hud] axis_hold '{hold_name}' disconnected by override signal '{name}'"
