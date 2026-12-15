@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 
 use crate::axis_hold::{AxisHoldController, StepOutcome};
-use crate::config::{AxisHoldConfig, ColorMaskConfig, HudConfig, Region};
+use crate::config::{AxisHoldConfig, ColorMaskConfig, HudConfig, Region, ReturnToConfig};
 use crate::digits::{extract_glyph_crops, glyph_filename, GlyphSet};
 use crate::ipc::{
     default_socket_path, read_frame, CpitClient, TelemetryEvent, TelemetrySnapshot,
@@ -245,6 +246,32 @@ fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
         }
     }
 
+    for (sig_name, rule) in &cfg.signals {
+        let Some(ref ret) = rule.return_to else {
+            continue;
+        };
+        let Some(ready_region) = ret.ready_region else {
+            continue;
+        };
+        let ready_region = ready_region.offset(ox, oy);
+        let mask_cfg = ret.ready_mask.unwrap_or(cfg.mask);
+        let t0 = Instant::now();
+        let img = capture_region(ready_region)?;
+        let cap_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mask = BinaryMask::from_ppm(&img, &mask_cfg);
+        let fill = mask.fill_ratio();
+        let ready = fill >= ret.min_fill_ratio;
+        println!(
+            "[return_to:{sig_name} -> {}] Capture: {:.2} ms | Region: {} | fill = {:.3} (min {:.2}) -> {}",
+            ret.state,
+            cap_ms,
+            ready_region.grim_geometry(),
+            fill,
+            ret.min_fill_ratio,
+            if ready { "READY" } else { "NOT READY" }
+        );
+    }
+
     for (name, hold) in &cfg.axis_holds {
         let glyphs = &hold_glyphs[name];
         let val_region = hold.value_region.offset(ox, oy);
@@ -253,11 +280,8 @@ fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
         let cap_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let t1 = Instant::now();
-        let val_read = glyphs.read_number_trimmed(
-            &val_img,
-            hold.value_strip_prefix,
-            hold.value_strip_suffix,
-        );
+        let val_read =
+            glyphs.read_number_trimmed(&val_img, hold.value_strip_prefix, hold.value_strip_suffix);
         let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
         println!(
@@ -614,7 +638,10 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
         .connect_watch()
         .map_err(|e| format!("failed to subscribe to cpit watch: {e}"))?;
 
-    let mut deploy_held_by: Option<String> = None;
+    let state_sync_actor = matcher.map(|matcher| {
+        spawn_state_sync_actor(socket_path.to_path_buf(), cfg.clone(), matcher, verbose)
+    });
+
     let mut active_holds: BTreeMap<String, RunningAxisHold> = BTreeMap::new();
 
     loop {
@@ -624,6 +651,9 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
                 if e.kind() == std::io::ErrorKind::UnexpectedEof
                     || e.kind() == std::io::ErrorKind::ConnectionReset =>
             {
+                if let Some(actor) = state_sync_actor {
+                    actor.shutdown();
+                }
                 for mut h in active_holds.into_values() {
                     h.stop_and_zero(&client);
                 }
@@ -631,6 +661,9 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
                 return Ok(());
             }
             Err(e) => {
+                if let Some(actor) = state_sync_actor {
+                    actor.shutdown();
+                }
                 for mut h in active_holds.into_values() {
                     h.stop_and_zero(&client);
                 }
@@ -641,7 +674,9 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
         // If configured for a specific profile, ignore signals and disarm active holds when another profile is active.
         if let Some(ref want_profile) = cfg.profile {
             if snap.profile != *want_profile {
-                deploy_held_by = None;
+                if let Some(ref actor) = state_sync_actor {
+                    actor.send(StateSyncMsg::ProfileMismatch);
+                }
                 for (_, mut h) in std::mem::take(&mut active_holds) {
                     h.stop_and_zero(&client);
                 }
@@ -653,26 +688,13 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
             continue;
         };
 
-        // 1. Discrete state-sync signal handling.
-        if let (Some(rule), Some(matcher)) = (cfg.signals.get(&name), matcher.as_ref()) {
-            if active {
-                ensure_hud_state(&client, &cfg, matcher, &rule.want_state);
-                if rule.deploy_on_hold {
-                    if let Some(ref deploy_key) = cfg.deploy_key {
-                        if let Err(e) = client.hold(deploy_key, true) {
-                            eprintln!("[cpit-hud] hold {deploy_key} on failed: {e}");
-                        } else {
-                            deploy_held_by = Some(name.clone());
-                        }
-                    }
-                }
-            } else if rule.deploy_on_hold && deploy_held_by.as_deref() == Some(name.as_str()) {
-                deploy_held_by = None;
-                if let Some(ref deploy_key) = cfg.deploy_key {
-                    if let Err(e) = client.hold(deploy_key, false) {
-                        eprintln!("[cpit-hud] hold {deploy_key} off failed: {e}");
-                    }
-                }
+        // 1. Discrete state-sync signal handling (serialized on its single-owner actor thread).
+        if let Some(ref actor) = state_sync_actor {
+            if cfg.signals.contains_key(&name) {
+                actor.send(StateSyncMsg::Signal {
+                    name: name.clone(),
+                    active,
+                });
             }
         }
 
@@ -731,23 +753,415 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
     }
 }
 
-fn ensure_hud_state(
-    client: &CpitClient,
+enum StateSyncMsg {
+    Signal { name: String, active: bool },
+    ProfileMismatch,
+    Shutdown,
+}
+
+struct StateSyncActorHandle {
+    tx: Sender<StateSyncMsg>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl StateSyncActorHandle {
+    fn send(&self, msg: StateSyncMsg) {
+        let _ = self.tx.send(msg);
+    }
+
+    fn shutdown(mut self) {
+        let _ = self.tx.send(StateSyncMsg::Shutdown);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+trait StateSyncIo {
+    fn resolve_origin(&self) -> (i32, i32);
+    fn capture(&self, region: Region) -> Result<PpmImage, String>;
+    fn tap(&self, target: &str, duration_ms: u32) -> Result<(), String>;
+    fn hold(&self, target: &str, active: bool) -> Result<(), String>;
+    fn sleep(&self, dur: Duration);
+}
+
+struct LiveStateSyncIo {
+    client: CpitClient,
+    window_relative: bool,
+}
+
+impl StateSyncIo for LiveStateSyncIo {
+    fn resolve_origin(&self) -> (i32, i32) {
+        resolve_origin(self.window_relative)
+    }
+
+    fn capture(&self, region: Region) -> Result<PpmImage, String> {
+        capture_region(region)
+    }
+
+    fn tap(&self, target: &str, duration_ms: u32) -> Result<(), String> {
+        self.client.tap(target, duration_ms)
+    }
+
+    fn hold(&self, target: &str, active: bool) -> Result<(), String> {
+        self.client.hold(target, active)
+    }
+
+    fn sleep(&self, dur: Duration) {
+        thread::sleep(dur);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ReturnPhase {
+    WaitingReady,
+    Confirming { confirmed: u32 },
+}
+
+struct PendingReturn {
+    source_signal: String,
+    rule: ReturnToConfig,
+    phase: ReturnPhase,
+    started_at: Instant,
+}
+
+fn spawn_state_sync_actor(
+    socket_path: PathBuf,
+    cfg: HudConfig,
+    matcher: TemplateMatcher,
+    verbose: bool,
+) -> StateSyncActorHandle {
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let io = LiveStateSyncIo {
+            client: CpitClient::new(&socket_path),
+            window_relative: cfg.window_relative,
+        };
+        run_state_sync_actor(&io, &cfg, &matcher, &rx, verbose);
+    });
+    StateSyncActorHandle {
+        tx,
+        handle: Some(handle),
+    }
+}
+
+fn run_state_sync_actor<I: StateSyncIo>(
+    io: &I,
+    cfg: &HudConfig,
+    matcher: &TemplateMatcher,
+    rx: &Receiver<StateSyncMsg>,
+    verbose: bool,
+) {
+    let mut deploy_held_by: Option<String> = None;
+    let mut pending_return: Option<PendingReturn> = None;
+
+    loop {
+        // Always drain any already-queued message before sleeping or polling so fresh
+        // user input preempts any pending return-to-state action.
+        let next_msg = match rx.try_recv() {
+            Ok(msg) => Some(msg),
+            Err(mpsc::TryRecvError::Disconnected) => break,
+            Err(mpsc::TryRecvError::Empty) => match pending_return.as_ref() {
+                None => match rx.recv() {
+                    Ok(msg) => Some(msg),
+                    Err(_) => break,
+                },
+                Some(pr) => {
+                    let max_wait = Duration::from_millis(pr.rule.max_wait_ms);
+                    let elapsed = pr.started_at.elapsed();
+                    if elapsed >= max_wait {
+                        eprintln!(
+                            "[cpit-hud] return_to '{}' (from '{}') timed out after {} ms",
+                            pr.rule.state, pr.source_signal, pr.rule.max_wait_ms
+                        );
+                        pending_return = None;
+                        continue;
+                    }
+                    let wait = Duration::from_millis(pr.rule.poll_ms).min(max_wait - elapsed);
+                    match rx.recv_timeout(wait) {
+                        Ok(msg) => Some(msg),
+                        Err(RecvTimeoutError::Timeout) => None,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            },
+        };
+
+        if let Some(msg) = next_msg {
+            if handle_state_sync_msg(
+                io,
+                cfg,
+                matcher,
+                msg,
+                &mut deploy_held_by,
+                &mut pending_return,
+                verbose,
+            ) {
+                break;
+            }
+            continue;
+        }
+
+        // Poll tick for an active `pending_return`.
+        if step_pending_return(
+            io,
+            cfg,
+            matcher,
+            rx,
+            &mut deploy_held_by,
+            &mut pending_return,
+            verbose,
+        ) {
+            break;
+        }
+    }
+
+    release_deploy(io, cfg, &mut deploy_held_by);
+}
+
+/// Processes a single incoming message on the state-sync actor. Returns `true` on `Shutdown`.
+fn handle_state_sync_msg<I: StateSyncIo>(
+    io: &I,
+    cfg: &HudConfig,
+    matcher: &TemplateMatcher,
+    msg: StateSyncMsg,
+    deploy_held_by: &mut Option<String>,
+    pending_return: &mut Option<PendingReturn>,
+    verbose: bool,
+) -> bool {
+    match msg {
+        StateSyncMsg::Shutdown => return true,
+        StateSyncMsg::ProfileMismatch => {
+            *pending_return = None;
+            release_deploy(io, cfg, deploy_held_by);
+        }
+        StateSyncMsg::Signal { name, active } => {
+            let Some(rule) = cfg.signals.get(&name) else {
+                return false;
+            };
+            if active {
+                if let Some(prev) = pending_return.take() {
+                    if verbose {
+                        eprintln!(
+                            "[cpit-hud] cancelled pending return_to '{}' due to signal '{name}'",
+                            prev.rule.state
+                        );
+                    }
+                }
+                ensure_hud_state(io, cfg, matcher, &rule.want_state);
+                if rule.deploy_on_hold {
+                    if let Some(ref deploy_key) = cfg.deploy_key {
+                        if let Err(e) = io.hold(deploy_key, true) {
+                            eprintln!("[cpit-hud] hold {deploy_key} on failed: {e}");
+                        } else {
+                            *deploy_held_by = Some(name);
+                        }
+                    }
+                }
+            } else {
+                if rule.deploy_on_hold && deploy_held_by.as_deref() == Some(name.as_str()) {
+                    release_deploy(io, cfg, deploy_held_by);
+                }
+                if deploy_held_by.is_none() {
+                    if let Some(ref ret) = rule.return_to {
+                        if verbose {
+                            eprintln!(
+                                "[cpit-hud] armed return_to '{}' after '{name}' release (confirm_checks={})",
+                                ret.state, ret.confirm_checks
+                            );
+                        }
+                        *pending_return = Some(PendingReturn {
+                            source_signal: name,
+                            rule: ret.clone(),
+                            phase: ReturnPhase::WaitingReady,
+                            started_at: Instant::now(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn release_deploy<I: StateSyncIo>(io: &I, cfg: &HudConfig, deploy_held_by: &mut Option<String>) {
+    if deploy_held_by.take().is_some() {
+        if let Some(ref deploy_key) = cfg.deploy_key {
+            if let Err(e) = io.hold(deploy_key, false) {
+                eprintln!("[cpit-hud] hold {deploy_key} off failed: {e}");
+            }
+        }
+    }
+}
+
+/// Advances an active `pending_return` by one poll tick. Returns `true` if a `Shutdown`
+/// message was drained from `rx` during the tick.
+fn step_pending_return<I: StateSyncIo>(
+    io: &I,
+    cfg: &HudConfig,
+    matcher: &TemplateMatcher,
+    rx: &Receiver<StateSyncMsg>,
+    deploy_held_by: &mut Option<String>,
+    pending_return: &mut Option<PendingReturn>,
+    verbose: bool,
+) -> bool {
+    let Some(pr) = pending_return.as_mut() else {
+        return false;
+    };
+
+    if pr.started_at.elapsed() >= Duration::from_millis(pr.rule.max_wait_ms) {
+        eprintln!(
+            "[cpit-hud] return_to '{}' (from '{}') timed out after {} ms",
+            pr.rule.state, pr.source_signal, pr.rule.max_wait_ms
+        );
+        *pending_return = None;
+        return false;
+    }
+
+    match pr.phase {
+        ReturnPhase::WaitingReady => {
+            if let Some(ready_region) = pr.rule.ready_region {
+                let (ox, oy) = io.resolve_origin();
+                let img = match io.capture(ready_region.offset(ox, oy)) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        if verbose {
+                            eprintln!("[cpit-hud] return_to ready capture failed: {e}");
+                        }
+                        return false;
+                    }
+                };
+                let mask_cfg = pr.rule.ready_mask.unwrap_or(cfg.mask);
+                let fill = BinaryMask::from_ppm(&img, &mask_cfg).fill_ratio();
+                if verbose {
+                    eprintln!(
+                        "[cpit-hud] return_to '{}' ready fill={fill:.2} (min {:.2})",
+                        pr.rule.state, pr.rule.min_fill_ratio
+                    );
+                }
+                if fill < pr.rule.min_fill_ratio {
+                    return false;
+                }
+            }
+
+            // Re-check for any incoming signal right before cycling the HUD so a fresh
+            // press can never race with the return-to-state tap.
+            if let Ok(msg) = rx.try_recv() {
+                return handle_state_sync_msg(
+                    io,
+                    cfg,
+                    matcher,
+                    msg,
+                    deploy_held_by,
+                    pending_return,
+                    verbose,
+                );
+            }
+
+            let target_state = pr.rule.state.clone();
+            let confirm_checks = pr.rule.confirm_checks;
+            let synced = ensure_hud_state(io, cfg, matcher, &target_state);
+            if synced && confirm_checks <= 1 {
+                eprintln!("[cpit-hud] return_to '{target_state}' confirmed (1/1); stopping poll.");
+                *pending_return = None;
+            } else {
+                pr.phase = ReturnPhase::Confirming {
+                    confirmed: u32::from(synced),
+                };
+            }
+        }
+        ReturnPhase::Confirming { confirmed } => {
+            let Some(region) = cfg.region else {
+                *pending_return = None;
+                return false;
+            };
+            let (ox, oy) = io.resolve_origin();
+            let img = match io.capture(region.offset(ox, oy)) {
+                Ok(i) => i,
+                Err(e) => {
+                    if verbose {
+                        eprintln!("[cpit-hud] return_to confirm capture failed: {e}");
+                    }
+                    return false;
+                }
+            };
+            let best = matcher.classify(&img).best;
+            match best {
+                Some((ref current, score)) if current == &pr.rule.state => {
+                    let next_confirmed = confirmed + 1;
+                    if verbose {
+                        eprintln!(
+                            "[cpit-hud] return_to '{}' confirm {next_confirmed}/{} ({score:.2})",
+                            pr.rule.state, pr.rule.confirm_checks
+                        );
+                    }
+                    if next_confirmed >= pr.rule.confirm_checks {
+                        eprintln!(
+                            "[cpit-hud] return_to '{}' confirmed ({next_confirmed}/{}); stopping poll.",
+                            pr.rule.state, pr.rule.confirm_checks
+                        );
+                        *pending_return = None;
+                    } else {
+                        pr.phase = ReturnPhase::Confirming {
+                            confirmed: next_confirmed,
+                        };
+                    }
+                }
+                Some((ref current, score)) => {
+                    // Re-check channel before retrying a cycle tap.
+                    if let Ok(msg) = rx.try_recv() {
+                        return handle_state_sync_msg(
+                            io,
+                            cfg,
+                            matcher,
+                            msg,
+                            deploy_held_by,
+                            pending_return,
+                            verbose,
+                        );
+                    }
+                    eprintln!(
+                        "[cpit-hud] return_to '{}' saw '{current}' ({score:.2}) during confirm; retrying sync",
+                        pr.rule.state
+                    );
+                    let target_state = pr.rule.state.clone();
+                    let synced = ensure_hud_state(io, cfg, matcher, &target_state);
+                    pr.phase = ReturnPhase::Confirming {
+                        confirmed: u32::from(synced),
+                    };
+                }
+                None => {
+                    if verbose {
+                        eprintln!(
+                            "[cpit-hud] return_to '{}' HUD unrecognized during confirm; resetting count",
+                            pr.rule.state
+                        );
+                    }
+                    pr.phase = ReturnPhase::Confirming { confirmed: 0 };
+                }
+            }
+        }
+    }
+    false
+}
+
+fn ensure_hud_state<I: StateSyncIo>(
+    io: &I,
     cfg: &HudConfig,
     matcher: &TemplateMatcher,
     want_state: &str,
-) {
+) -> bool {
     let (Some(region), Some(cycle_key)) = (cfg.region, cfg.cycle_key.as_deref()) else {
-        return;
+        return false;
     };
-    let (ox, oy) = resolve_origin(cfg.window_relative);
+    let (ox, oy) = io.resolve_origin();
     let region = region.offset(ox, oy);
     for attempt in 0..=cfg.max_cycles {
-        let img = match capture_region(region) {
+        let img = match io.capture(region) {
             Ok(i) => i,
             Err(e) => {
                 eprintln!("[cpit-hud] capture failed: {e}");
-                return;
+                return false;
             }
         };
         let best = matcher.classify(&img).best;
@@ -758,7 +1172,7 @@ fn ensure_hud_state(
                         "[cpit-hud] synced to '{want_state}' ({score:.2}) after {attempt} cycle(s)"
                     );
                 }
-                return;
+                return true;
             }
             Some((ref current, score)) => {
                 if attempt == cfg.max_cycles {
@@ -766,25 +1180,354 @@ fn ensure_hud_state(
                         "[cpit-hud] still on '{current}' ({score:.2}) after max_cycles={}",
                         cfg.max_cycles
                     );
-                    return;
+                    return false;
                 }
                 eprintln!(
                     "[cpit-hud] HUD is '{current}' ({score:.2}), want '{want_state}' -> tapping {cycle_key}"
                 );
-                if let Err(e) = client.tap(cycle_key, cfg.tap_ms) {
+                if let Err(e) = io.tap(cycle_key, cfg.tap_ms) {
                     eprintln!("[cpit-hud] tap {cycle_key} failed: {e}");
-                    return;
+                    return false;
                 }
                 // Wait for the tap duration PLUS post-release HUD render settle time
                 // so the next capture never reads the pre-switch frame and double-flips.
-                thread::sleep(Duration::from_millis(
+                io.sleep(Duration::from_millis(
                     u64::from(cfg.tap_ms) + cfg.switch_wait_ms,
                 ));
             }
             None => {
                 eprintln!("[cpit-hud] HUD state unrecognized (menu/hidden?), skipping cycle");
-                return;
+                return false;
             }
         }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::SignalRule;
+    use std::cell::RefCell;
+
+    const STATE_REGION: Region = Region {
+        x: 10,
+        y: 10,
+        w: 4,
+        h: 2,
+    };
+    const READY_REGION: Region = Region {
+        x: 50,
+        y: 20,
+        w: 4,
+        h: 2,
+    };
+
+    fn make_state_img(left_green: bool) -> PpmImage {
+        let mut rgb = Vec::with_capacity(4 * 2 * 3);
+        for _y in 0..2 {
+            for x in 0..4 {
+                let is_green = if left_green { x < 2 } else { x >= 2 };
+                if is_green {
+                    rgb.extend_from_slice(&[0, 255, 0]);
+                } else {
+                    rgb.extend_from_slice(&[10, 10, 10]);
+                }
+            }
+        }
+        PpmImage {
+            width: 4,
+            height: 2,
+            rgb,
+        }
+    }
+
+    fn make_bar_img(full: bool) -> PpmImage {
+        let px = if full {
+            [99u8, 184, 99]
+        } else {
+            [99u8, 99, 99]
+        };
+        PpmImage {
+            width: 4,
+            height: 2,
+            rgb: px.repeat(8),
+        }
+    }
+
+    struct MockIo {
+        state_a_active: RefCell<bool>,
+        bar_ready: RefCell<bool>,
+        taps: RefCell<Vec<String>>,
+        holds: RefCell<Vec<(String, bool)>>,
+        on_ready_capture: Option<Box<dyn Fn()>>,
+    }
+
+    impl MockIo {
+        fn new(state_a_active: bool, bar_ready: bool) -> Self {
+            Self {
+                state_a_active: RefCell::new(state_a_active),
+                bar_ready: RefCell::new(bar_ready),
+                taps: RefCell::new(Vec::new()),
+                holds: RefCell::new(Vec::new()),
+                on_ready_capture: None,
+            }
+        }
+    }
+
+    impl StateSyncIo for MockIo {
+        fn resolve_origin(&self) -> (i32, i32) {
+            (0, 0)
+        }
+
+        fn capture(&self, region: Region) -> Result<PpmImage, String> {
+            if region == STATE_REGION {
+                Ok(make_state_img(*self.state_a_active.borrow()))
+            } else if region == READY_REGION {
+                if let Some(ref cb) = self.on_ready_capture {
+                    cb();
+                }
+                Ok(make_bar_img(*self.bar_ready.borrow()))
+            } else {
+                Err(format!("unexpected region {region:?}"))
+            }
+        }
+
+        fn tap(&self, target: &str, _duration_ms: u32) -> Result<(), String> {
+            self.taps.borrow_mut().push(target.to_string());
+            let mut cur = self.state_a_active.borrow_mut();
+            *cur = !*cur;
+            Ok(())
+        }
+
+        fn hold(&self, target: &str, active: bool) -> Result<(), String> {
+            self.holds.borrow_mut().push((target.to_string(), active));
+            Ok(())
+        }
+
+        fn sleep(&self, _dur: Duration) {}
+    }
+
+    fn test_cfg_and_matcher(max_wait_ms: u64) -> (HudConfig, TemplateMatcher) {
+        let mask_cfg = ColorMaskConfig::default();
+        let mut templates = BTreeMap::new();
+        templates.insert(
+            "state_a".to_string(),
+            BinaryMask::from_ppm(&make_state_img(true), &mask_cfg),
+        );
+        templates.insert(
+            "state_b".to_string(),
+            BinaryMask::from_ppm(&make_state_img(false), &mask_cfg),
+        );
+        let matcher = TemplateMatcher::from_templates(mask_cfg, 0.45, templates);
+
+        let mut signals = BTreeMap::new();
+        signals.insert(
+            "sig_a".to_string(),
+            SignalRule {
+                want_state: "state_a".to_string(),
+                deploy_on_hold: true,
+                return_to: None,
+            },
+        );
+        signals.insert(
+            "sig_b".to_string(),
+            SignalRule {
+                want_state: "state_b".to_string(),
+                deploy_on_hold: true,
+                return_to: Some(ReturnToConfig {
+                    state: "state_a".to_string(),
+                    ready_region: Some(READY_REGION),
+                    ready_mask: None,
+                    min_fill_ratio: 0.70,
+                    poll_ms: 50,
+                    confirm_checks: 3,
+                    max_wait_ms,
+                }),
+            },
+        );
+
+        let cfg = HudConfig {
+            profile: None,
+            window_relative: false,
+            region: Some(STATE_REGION),
+            mask: mask_cfg,
+            min_score: 0.45,
+            cycle_key: Some("key:KEY_V".to_string()),
+            deploy_key: Some("key:KEY_X".to_string()),
+            tap_ms: 40,
+            switch_wait_ms: 120,
+            max_cycles: 2,
+            states: BTreeMap::new(),
+            signals,
+            axis_holds: BTreeMap::new(),
+        };
+        (cfg, matcher)
+    }
+
+    #[test]
+    fn return_to_waits_for_ready_switches_and_stops_after_3_confirms() {
+        let (cfg, matcher) = test_cfg_and_matcher(30_000);
+        let io = MockIo::new(true, false);
+        let (_tx, rx) = mpsc::channel();
+        let mut deploy_held_by = None;
+        let mut pending = None;
+
+        // Press sig_b -> switches from state_a to state_b and holds deploy.
+        handle_state_sync_msg(
+            &io,
+            &cfg,
+            &matcher,
+            StateSyncMsg::Signal {
+                name: "sig_b".into(),
+                active: true,
+            },
+            &mut deploy_held_by,
+            &mut pending,
+            false,
+        );
+        assert!(!*io.state_a_active.borrow());
+        assert_eq!(io.taps.borrow().len(), 1);
+        assert!(pending.is_none());
+
+        // Release sig_b -> releases deploy and arms pending return_to state_a.
+        handle_state_sync_msg(
+            &io,
+            &cfg,
+            &matcher,
+            StateSyncMsg::Signal {
+                name: "sig_b".into(),
+                active: false,
+            },
+            &mut deploy_held_by,
+            &mut pending,
+            false,
+        );
+        assert!(pending.is_some());
+        assert_eq!(pending.as_ref().unwrap().phase, ReturnPhase::WaitingReady);
+
+        // Bar not ready yet -> stays in WaitingReady without tapping.
+        step_pending_return(
+            &io,
+            &cfg,
+            &matcher,
+            &rx,
+            &mut deploy_held_by,
+            &mut pending,
+            false,
+        );
+        assert_eq!(io.taps.borrow().len(), 1);
+        assert_eq!(pending.as_ref().unwrap().phase, ReturnPhase::WaitingReady);
+
+        // Bar becomes ready -> switches back to state_a (check 1/3).
+        *io.bar_ready.borrow_mut() = true;
+        step_pending_return(
+            &io,
+            &cfg,
+            &matcher,
+            &rx,
+            &mut deploy_held_by,
+            &mut pending,
+            false,
+        );
+        assert!(*io.state_a_active.borrow());
+        assert_eq!(io.taps.borrow().len(), 2);
+        assert_eq!(
+            pending.as_ref().unwrap().phase,
+            ReturnPhase::Confirming { confirmed: 1 }
+        );
+
+        // Check 2/3.
+        step_pending_return(
+            &io,
+            &cfg,
+            &matcher,
+            &rx,
+            &mut deploy_held_by,
+            &mut pending,
+            false,
+        );
+        assert_eq!(
+            pending.as_ref().unwrap().phase,
+            ReturnPhase::Confirming { confirmed: 2 }
+        );
+
+        // Check 3/3 -> clears pending_return so polling stops completely.
+        step_pending_return(
+            &io,
+            &cfg,
+            &matcher,
+            &rx,
+            &mut deploy_held_by,
+            &mut pending,
+            false,
+        );
+        assert!(pending.is_none());
+        assert_eq!(io.taps.borrow().len(), 2);
+    }
+
+    #[test]
+    fn incoming_signal_preempts_return_before_cycle_tap() {
+        let (cfg, matcher) = test_cfg_and_matcher(30_000);
+        let (tx, rx) = mpsc::channel();
+        let mut io = MockIo::new(false, true);
+        // Simulate sig_b arriving right as the ready bar capture completes.
+        let tx_clone = tx.clone();
+        io.on_ready_capture = Some(Box::new(move || {
+            let _ = tx_clone.send(StateSyncMsg::Signal {
+                name: "sig_b".into(),
+                active: true,
+            });
+        }));
+
+        let mut deploy_held_by = None;
+        let mut pending = Some(PendingReturn {
+            source_signal: "sig_b".into(),
+            rule: cfg.signals["sig_b"].return_to.clone().unwrap(),
+            phase: ReturnPhase::WaitingReady,
+            started_at: Instant::now(),
+        });
+
+        step_pending_return(
+            &io,
+            &cfg,
+            &matcher,
+            &rx,
+            &mut deploy_held_by,
+            &mut pending,
+            false,
+        );
+
+        // Preempted: never tapped KEY_V to flip to state_a, stayed on state_b, held deploy!
+        assert!(!*io.state_a_active.borrow());
+        assert_eq!(io.taps.borrow().len(), 0);
+        assert_eq!(deploy_held_by.as_deref(), Some("sig_b"));
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn timeout_stops_polling() {
+        let (cfg, matcher) = test_cfg_and_matcher(1);
+        let io = MockIo::new(false, false);
+        let (_tx, rx) = mpsc::channel();
+        let mut deploy_held_by = None;
+        let mut pending = Some(PendingReturn {
+            source_signal: "sig_b".into(),
+            rule: cfg.signals["sig_b"].return_to.clone().unwrap(),
+            phase: ReturnPhase::WaitingReady,
+            started_at: Instant::now() - Duration::from_millis(10),
+        });
+
+        step_pending_return(
+            &io,
+            &cfg,
+            &matcher,
+            &rx,
+            &mut deploy_held_by,
+            &mut pending,
+            false,
+        );
+        assert!(pending.is_none());
+        assert_eq!(io.taps.borrow().len(), 0);
     }
 }

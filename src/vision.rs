@@ -187,6 +187,14 @@ impl BinaryMask {
             (intersection as f32) / (union as f32)
         }
     }
+
+    /// Fraction of pixels in this mask that matched the foreground color (`0.0..=1.0`).
+    pub fn fill_ratio(&self) -> f32 {
+        if self.bits.is_empty() {
+            return 0.0;
+        }
+        self.active_pixels as f32 / self.bits.len() as f32
+    }
 }
 
 /// Loaded set of reference HUD state templates ready for sub-millisecond classification.
@@ -273,6 +281,32 @@ pub fn capture_region(region: Region) -> Result<PpmImage, String> {
         ));
     }
     PpmImage::from_bytes(&out.stdout)
+}
+
+/// Queries the focused Hyprland window's `(x, y)` origin via `hyprctl activewindow -j`.
+/// Returns `(0, 0)` if `hyprctl` is unavailable or no active window is reported.
+pub fn active_window_origin() -> (i32, i32) {
+    let Ok(out) = Command::new("hyprctl")
+        .args(["activewindow", "-j"])
+        .output()
+    else {
+        return (0, 0);
+    };
+    if !out.status.success() {
+        return (0, 0);
+    }
+    parse_hyprctl_origin(&out.stdout).unwrap_or((0, 0))
+}
+
+fn parse_hyprctl_origin(bytes: &[u8]) -> Option<(i32, i32)> {
+    let val: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let at = val.get("at")?.as_array()?;
+    if at.len() != 2 {
+        return None;
+    }
+    let x = at[0].as_i64()?.try_into().ok()?;
+    let y = at[1].as_i64()?.try_into().ok()?;
+    Some((x, y))
 }
 
 #[cfg(test)]
@@ -410,30 +444,34 @@ mod tests {
         assert_eq!(parse_hyprctl_origin(b"{}"), None);
         assert_eq!(parse_hyprctl_origin(b"invalid"), None);
     }
-}
 
-/// Queries the focused Hyprland window's `(x, y)` origin via `hyprctl activewindow -j`.
-/// Returns `(0, 0)` if `hyprctl` is unavailable or no active window is reported.
-pub fn active_window_origin() -> (i32, i32) {
-    let Ok(out) = Command::new("hyprctl")
-        .args(["activewindow", "-j"])
-        .output()
-    else {
-        return (0, 0);
-    };
-    if !out.status.success() {
-        return (0, 0);
-    }
-    parse_hyprctl_origin(&out.stdout).unwrap_or((0, 0))
-}
+    #[test]
+    fn fill_ratio_measures_foreground_fraction() {
+        let mask_cfg = ColorMaskConfig::default();
+        let grey = PpmImage {
+            width: 4,
+            height: 2,
+            rgb: [99u8, 99, 99].repeat(8),
+        };
+        assert_eq!(BinaryMask::from_ppm(&grey, &mask_cfg).fill_ratio(), 0.0);
 
-fn parse_hyprctl_origin(bytes: &[u8]) -> Option<(i32, i32)> {
-    let val: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    let at = val.get("at")?.as_array()?;
-    if at.len() != 2 {
-        return None;
+        let full_green = PpmImage {
+            width: 4,
+            height: 2,
+            rgb: [99u8, 184, 99].repeat(8),
+        };
+        assert_eq!(
+            BinaryMask::from_ppm(&full_green, &mask_cfg).fill_ratio(),
+            1.0
+        );
+
+        let mut half_rgb = [99u8, 184, 99].repeat(4);
+        half_rgb.extend([99u8, 99, 99].repeat(4));
+        let half = PpmImage {
+            width: 4,
+            height: 2,
+            rgb: half_rgb,
+        };
+        assert!((BinaryMask::from_ppm(&half, &mask_cfg).fill_ratio() - 0.5).abs() < 1e-6);
     }
-    let x = at[0].as_i64()?.try_into().ok()?;
-    let y = at[1].as_i64()?.try_into().ok()?;
-    Some((x, y))
 }

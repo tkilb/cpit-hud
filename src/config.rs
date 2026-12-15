@@ -183,6 +183,22 @@ const fn default_max_bad_frames() -> u32 {
     3
 }
 
+const fn default_min_fill_ratio() -> f32 {
+    0.70
+}
+
+const fn default_return_poll_ms() -> u64 {
+    250
+}
+
+const fn default_confirm_checks() -> u32 {
+    3
+}
+
+const fn default_max_wait_ms() -> u64 {
+    30_000
+}
+
 /// Generic closed-loop HUD numeric controller driving an additive CPit virtual axis offset.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AxisHoldConfig {
@@ -278,14 +294,47 @@ pub struct AxisHoldConfig {
     pub rearm_on_occlusion: bool,
 }
 
+/// Optional post-release state-return rule on a discrete `SignalRule`.
+///
+/// After the signal turns off, waits (optionally polling `ready_region` until its
+/// color-masked pixel fill ratio reaches `min_fill_ratio`), cycles the HUD back to
+/// `state`, and confirms `state` for `confirm_checks` consecutive polls before going idle.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReturnToConfig {
+    /// Target HUD state to return to after the signal is released (must exist in `states`).
+    pub state: String,
+    /// Optional HUD region to poll for readiness (e.g. the right tip of a recharge bar).
+    /// When omitted, returns immediately upon signal release.
+    #[serde(default)]
+    pub ready_region: Option<Region>,
+    /// Optional color mask override for `ready_region` (defaults to top-level `mask`).
+    #[serde(default)]
+    pub ready_mask: Option<ColorMaskConfig>,
+    /// Minimum fraction (`0.0..=1.0`) of masked foreground pixels in `ready_region` to be considered ready.
+    #[serde(default = "default_min_fill_ratio")]
+    pub min_fill_ratio: f32,
+    /// Polling interval in ms while waiting for readiness and while confirming the returned state.
+    #[serde(default = "default_return_poll_ms")]
+    pub poll_ms: u64,
+    /// Number of consecutive checks confirming `state` before stopping polling.
+    #[serde(default = "default_confirm_checks")]
+    pub confirm_checks: u32,
+    /// Maximum total wait duration in ms before giving up (prevents unbounded polling if HUD is occluded).
+    #[serde(default = "default_max_wait_ms")]
+    pub max_wait_ms: u64,
+}
+
 /// Action to run when a named CPit `signal:<name>` transitions.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SignalRule {
     /// Target HUD state name (must exist in `states`).
     pub want_state: String,
     /// When `true` (default), holds `deploy_key` while the signal is active and releases it on signal off.
     #[serde(default = "default_true")]
     pub deploy_on_hold: bool,
+    /// Optional rule to automatically return the HUD to a default state after this signal is released.
+    #[serde(default)]
+    pub return_to: Option<ReturnToConfig>,
 }
 
 /// Top-level `cpit-hud` YAML configuration.
@@ -374,6 +423,36 @@ impl HudConfig {
                     "signal '{sig_name}' has deploy_on_hold=true but no deploy_key is configured"
                 ));
             }
+            if let Some(ref ret) = rule.return_to {
+                if !cfg.states.contains_key(&ret.state) {
+                    return Err(format!(
+                        "signal '{sig_name}' return_to references unknown state '{}'",
+                        ret.state
+                    ));
+                }
+                if !(ret.min_fill_ratio > 0.0 && ret.min_fill_ratio <= 1.0) {
+                    return Err(format!(
+                        "signal '{sig_name}' return_to.min_fill_ratio ({}) must be in (0.0, 1.0]",
+                        ret.min_fill_ratio
+                    ));
+                }
+                if ret.poll_ms < 50 || ret.poll_ms > 5_000 {
+                    return Err(format!(
+                        "signal '{sig_name}' return_to.poll_ms ({}) must be in 50..=5000",
+                        ret.poll_ms
+                    ));
+                }
+                if ret.confirm_checks == 0 {
+                    return Err(format!(
+                        "signal '{sig_name}' return_to.confirm_checks must be >= 1"
+                    ));
+                }
+                if ret.max_wait_ms == 0 {
+                    return Err(format!(
+                        "signal '{sig_name}' return_to.max_wait_ms must be >= 1"
+                    ));
+                }
+            }
         }
 
         for (name, hold) in &cfg.axis_holds {
@@ -420,5 +499,91 @@ impl HudConfig {
         }
 
         Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load_yaml(yaml: &str) -> Result<HudConfig, String> {
+        let dir = std::env::temp_dir().join(format!(
+            "cpit-hud-cfg-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.yaml");
+        fs::write(&path, yaml).unwrap();
+        let res = HudConfig::load(&path);
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn parses_return_to_with_defaults() {
+        let cfg = load_yaml(
+            r#"
+region: { x: 10, y: 10, w: 50, h: 20 }
+cycle_key: key:KEY_V
+deploy_key: key:KEY_X
+states:
+  state_a: a.ppm
+  state_b: b.ppm
+signals:
+  sig_b:
+    want_state: state_b
+    return_to:
+      state: state_a
+      ready_region: { x: 100, y: 20, w: 12, h: 10 }
+"#,
+        )
+        .expect("valid config");
+        let ret = cfg.signals["sig_b"].return_to.as_ref().unwrap();
+        assert_eq!(ret.state, "state_a");
+        assert_eq!(
+            ret.ready_region,
+            Some(Region {
+                x: 100,
+                y: 20,
+                w: 12,
+                h: 10
+            })
+        );
+        assert_eq!(ret.confirm_checks, 3);
+        assert_eq!(ret.poll_ms, 250);
+        assert_eq!(ret.max_wait_ms, 30_000);
+        assert!((ret.min_fill_ratio - 0.70).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rejects_invalid_return_to_configs() {
+        let base = |ret_yaml: &str| {
+            format!(
+                r#"
+region: {{ x: 10, y: 10, w: 50, h: 20 }}
+cycle_key: key:KEY_V
+deploy_key: key:KEY_X
+states:
+  state_a: a.ppm
+  state_b: b.ppm
+signals:
+  sig_b:
+    want_state: state_b
+    return_to:
+{ret_yaml}
+"#
+            )
+        };
+
+        assert!(load_yaml(&base("      state: missing")).is_err());
+        assert!(load_yaml(&base("      state: state_a\n      min_fill_ratio: 0.0")).is_err());
+        assert!(load_yaml(&base("      state: state_a\n      min_fill_ratio: 1.5")).is_err());
+        assert!(load_yaml(&base("      state: state_a\n      poll_ms: 10")).is_err());
+        assert!(load_yaml(&base("      state: state_a\n      confirm_checks: 0")).is_err());
+        assert!(load_yaml(&base("      state: state_a\n      max_wait_ms: 0")).is_err());
     }
 }
