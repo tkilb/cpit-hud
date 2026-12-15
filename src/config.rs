@@ -271,6 +271,9 @@ pub struct RateStepConfig {
     /// Maximum rate clamp when `steps` is empty (e.g. `6.0`).
     #[serde(default)]
     pub max: f32,
+    /// When `true`, stepping onto `0.0` switches to `latch` (value-hold) mode instead of direct `0.0` rate hold.
+    #[serde(default)]
+    pub zero_latches: bool,
 }
 
 impl RateStepConfig {

@@ -647,6 +647,7 @@ fn spawn_axis_hold_worker(
         );
 
         let mut last_tick = Instant::now();
+        let mut last_commanded_offset: Option<f32> = None;
         let mut last_mode_gen = worker_mode_gen.load(Ordering::SeqCst);
         let mut hold_below_tracker = cfg
             .hold_below
@@ -917,13 +918,24 @@ fn spawn_axis_hold_worker(
 
             match outcome {
                 StepOutcome::Command { offset, ttl_ms } => {
+                    last_commanded_offset = Some(offset);
                     if let Err(e) = client.axis_offset(&cfg.axis, offset, ttl_ms) {
                         eprintln!("[cpit-hud] axis_hold '{name}' IPC error: {e}");
                         break;
                     }
                 }
-                StepOutcome::HoldLast => {}
+                StepOutcome::HoldLast => {
+                    // Keep refreshing the last safe offset during brief HUD glitches/occlusions
+                    // so CPit's deadman TTL does not expire early before `max_bad_frames`.
+                    if let Some(offset) = last_commanded_offset {
+                        if let Err(e) = client.axis_offset(&cfg.axis, offset, cfg.ttl_ms) {
+                            eprintln!("[cpit-hud] axis_hold '{name}' IPC error on HoldLast: {e}");
+                            break;
+                        }
+                    }
+                }
                 StepOutcome::Occluded => {
+                    last_commanded_offset = None;
                     let _ = client.axis_offset(&cfg.axis, 0.0, 0);
                     eprintln!(
                         "[cpit-hud] axis_hold '{name}' paused (HUD occluded, axis zeroed); watching for recovery..."
@@ -1191,7 +1203,7 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
                         };
                         let next_rate = rs.next_rate(base_rate, *step_up);
                         step_rates.insert(hold_name.clone(), next_rate);
-                        let cmd = if next_rate.abs() < 1e-3 {
+                        let cmd = if rs.zero_latches && next_rate.abs() < 1e-3 {
                             LiveModeCmd::Latch
                         } else {
                             LiveModeCmd::Rate(next_rate)
