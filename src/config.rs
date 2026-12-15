@@ -223,6 +223,11 @@ pub struct HoldBelowConfig {
     /// Normalized virtual axis value (`-1.0..=1.0`) to hold once latched (default `-1.0`).
     #[serde(default = "default_latch_axis_value")]
     pub latch_axis_value: f32,
+    /// Optional conditional minimum floor on the monitored `region` during value-hold (`latch`) mode.
+    /// Activated whenever value-hold starts with `monitored >= min_floor`; if `monitored` subsequently
+    /// drops below `min_floor`, raises the live target to maintain at least `min_floor`.
+    #[serde(default)]
+    pub min_floor: Option<f32>,
 }
 
 /// Keyword mode for `AxisHoldConfig::mode_signals`.
@@ -564,6 +569,14 @@ impl HudConfig {
                         "axis_holds.{name}: hold_below.latch_axis_value ({}) must be in -1.0..=1.0",
                         hb.latch_axis_value
                     ));
+                }
+                if let Some(floor) = hb.min_floor {
+                    if !floor.is_finite() || floor <= hb.threshold {
+                        return Err(format!(
+                            "axis_holds.{name}: hold_below.min_floor ({floor}) must be finite and > threshold ({})",
+                            hb.threshold
+                        ));
+                    }
                 }
             }
             if hold.arm_min > hold.arm_max {

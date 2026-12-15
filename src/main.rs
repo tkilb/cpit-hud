@@ -386,19 +386,23 @@ impl Drop for AliveGuard {
     }
 }
 
-/// Pure tracker for `AxisHoldConfig::hold_below`.
+/// Pure tracker for `AxisHoldConfig::hold_below` (idle latch + optional conditional floor).
 struct HoldBelowTracker {
     threshold: f32,
     hold_dur: Duration,
+    min_floor: Option<f32>,
+    floor_armed: Option<bool>,
     below_since: Option<Instant>,
     latched: bool,
 }
 
 impl HoldBelowTracker {
-    fn new(threshold: f32, hold_ms: u64) -> Self {
+    fn new(threshold: f32, hold_ms: u64, min_floor: Option<f32>) -> Self {
         Self {
             threshold,
             hold_dur: Duration::from_millis(hold_ms),
+            min_floor,
+            floor_armed: None,
             below_since: None,
             latched: false,
         }
@@ -425,9 +429,27 @@ impl HoldBelowTracker {
         false
     }
 
+    /// Evaluates the conditional `min_floor` guard during value-hold (`latch`) mode.
+    /// Returns `Some(deficit)` (> 0.0) when the floor is armed and `reading < min_floor`.
+    fn check_floor_deficit(&mut self, reading: Option<f32>) -> Option<f32> {
+        let floor = self.min_floor?;
+        let v = reading.filter(|x| x.is_finite())?;
+        let armed = *self.floor_armed.get_or_insert(v >= floor);
+        if armed && v < floor {
+            Some(floor - v)
+        } else {
+            None
+        }
+    }
+
+    fn reset_floor(&mut self) {
+        self.floor_armed = None;
+    }
+
     fn reset(&mut self) {
         self.below_since = None;
         self.latched = false;
+        self.floor_armed = None;
     }
 }
 
@@ -594,7 +616,7 @@ fn spawn_axis_hold_worker(
         let mut hold_below_tracker = cfg
             .hold_below
             .as_ref()
-            .map(|hb| HoldBelowTracker::new(hb.threshold, hb.hold_ms));
+            .map(|hb| HoldBelowTracker::new(hb.threshold, hb.hold_ms, hb.min_floor));
 
         while !worker_stop.load(Ordering::SeqCst) {
             let loop_start = Instant::now();
@@ -693,7 +715,8 @@ fn spawn_axis_hold_worker(
             });
             let direct_rate = rate_read.as_ref().and_then(|r| r.value);
 
-            // Optional secondary `hold_below` monitor check.
+            // Optional secondary `hold_below` monitor check (idle latch + conditional floor).
+            let mut hb_monitor_val = None;
             if let (Some(ref hb), Some(ref mut tracker)) =
                 (&cfg.hold_below, &mut hold_below_tracker)
             {
@@ -704,6 +727,7 @@ fn spawn_axis_hold_worker(
                             .read_number_trimmed(&img, hb.strip_prefix, hb.strip_suffix)
                             .value
                     });
+                hb_monitor_val = hb_val;
                 if tracker.update(hb_val, Instant::now()) {
                     eprintln!(
                         "[cpit-hud] axis_hold '{name}' latching {} to {:+.2} (monitor {:?} <= {} for {} ms)",
@@ -732,12 +756,20 @@ fn spawn_axis_hold_worker(
                 // from `hold_below` (repeat presses while already latched are idempotent).
                 if mode_changed && (ctrl.is_direct_rate() || just_unlatched) {
                     ctrl.latch_current_value();
+                    if let Some(ref mut tracker) = hold_below_tracker {
+                        tracker.reset_floor();
+                    }
                     eprintln!(
                         "[cpit-hud] axis_hold '{name}' latched value -> {:.1}",
                         ctrl.active_target()
                     );
                 }
             } else if live_t.is_finite() {
+                if mode_changed {
+                    if let Some(ref mut tracker) = hold_below_tracker {
+                        tracker.reset_floor();
+                    }
+                }
                 ctrl.set_direct_rate(live_t);
             } else if let Some(alt_t) = cfg.alt_target {
                 let base_t = cfg.target.unwrap_or_else(|| ctrl.active_target());
@@ -747,6 +779,19 @@ fn spawn_axis_hold_worker(
                     base_t
                 };
                 ctrl.set_target(active_target);
+            }
+
+            // Conditional floor guard: in value-hold (`!is_direct_rate`), if the secondary
+            // monitor drops below `min_floor` (when armed >= `min_floor`), raise target to clear it.
+            if !ctrl.is_direct_rate() {
+                if let (Some(ref mut tracker), Some(cur_val)) = (&mut hold_below_tracker, value) {
+                    if let Some(deficit) = tracker.check_floor_deficit(hb_monitor_val) {
+                        let floor_target = cur_val + deficit;
+                        if floor_target > ctrl.active_target() {
+                            ctrl.set_target(floor_target);
+                        }
+                    }
+                }
             }
 
             let outcome = ctrl.step(value, direct_rate, dt_s);
@@ -1832,8 +1877,16 @@ mod tests {
 
     #[test]
     fn hold_below_tracker_latches_after_duration_and_resets_above_threshold() {
-        let mut tracker = HoldBelowTracker::new(1.0, 3_000);
+        let mut tracker = HoldBelowTracker::new(1.0, 3_000, Some(40.0));
         let t0 = Instant::now();
+
+        // Conditional floor: engaged at 55m (>=40m) -> armed, dipping to 32m yields 8m deficit.
+        assert_eq!(tracker.check_floor_deficit(Some(55.0)), None);
+        assert_eq!(tracker.check_floor_deficit(Some(32.0)), Some(8.0));
+        // Reset and engage at 15m (<40m) -> floor stays disarmed so hovering low works.
+        tracker.reset_floor();
+        assert_eq!(tracker.check_floor_deficit(Some(15.0)), None);
+        assert_eq!(tracker.check_floor_deficit(Some(10.0)), None);
 
         assert!(!tracker.update(Some(2.5), t0));
         assert!(!tracker.update(Some(1.0), t0 + Duration::from_millis(100)));
