@@ -1011,8 +1011,8 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
     let mut signal_to_hold: BTreeMap<String, String> = BTreeMap::new();
     // Map idempotent mode signal -> (controller name, ModeTarget)
     let mut mode_signal_to_hold: BTreeMap<String, (String, ModeTarget)> = BTreeMap::new();
-    // Map stepped rate signal -> (controller name, signed step delta)
-    let mut step_signal_to_hold: BTreeMap<String, (String, f32)> = BTreeMap::new();
+    // Map stepped rate signal -> (controller name, step_up: bool)
+    let mut step_signal_to_hold: BTreeMap<String, (String, bool)> = BTreeMap::new();
     // Map alt-target toggle signal -> controller name
     let mut alt_signal_to_hold: BTreeMap<String, String> = BTreeMap::new();
     // Map external disarm signal -> list of controller names
@@ -1032,8 +1032,8 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
             mode_signal_to_hold.insert(mode_sig.clone(), (name.clone(), target_val));
         }
         if let Some(ref rs) = hold.rate_steps {
-            step_signal_to_hold.insert(rs.minus_signal.clone(), (name.clone(), -rs.step));
-            step_signal_to_hold.insert(rs.plus_signal.clone(), (name.clone(), rs.step));
+            step_signal_to_hold.insert(rs.minus_signal.clone(), (name.clone(), false));
+            step_signal_to_hold.insert(rs.plus_signal.clone(), (name.clone(), true));
         }
         if let Some(ref alt_sig) = hold.alt_target_signal {
             alt_signal_to_hold.insert(alt_sig.clone(), name.clone());
@@ -1177,7 +1177,7 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
                     }
                 }
                 dispatch_mode = Some((hold_name.clone(), cmd));
-            } else if let Some((hold_name, step_delta)) = step_signal_to_hold.get(&name) {
+            } else if let Some((hold_name, step_up)) = step_signal_to_hold.get(&name) {
                 last_double_tap.remove(hold_name);
                 if let Some((hold_cfg, _)) = hold_by_name.get(hold_name) {
                     if let Some(ref rs) = hold_cfg.rate_steps {
@@ -1189,7 +1189,7 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
                         } else {
                             0.0
                         };
-                        let next_rate = (base_rate + *step_delta).clamp(rs.min, rs.max);
+                        let next_rate = rs.next_rate(base_rate, *step_up);
                         step_rates.insert(hold_name.clone(), next_rate);
                         let cmd = if next_rate.abs() < 1e-3 {
                             LiveModeCmd::Latch

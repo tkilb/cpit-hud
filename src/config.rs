@@ -250,20 +250,52 @@ pub enum ModeTarget {
 
 /// Optional stepped rate-encoder configuration on an `AxisHoldConfig`.
 ///
-/// `minus_signal` / `plus_signal` step a live rate setpoint by `step` within `min..=max`.
-/// Stepping onto `0.0` transitions into `latch` (value-hold) mode.
+/// `minus_signal` / `plus_signal` step a live rate setpoint either through an explicit
+/// ascending `steps` list (e.g. `[-4.0, -2.0, -1.0, 0.0, 2.0, 4.0, 6.0]`) or uniformly by
+/// `step` within `min..=max`. Stepping onto `0.0` transitions into `latch` (value-hold) mode.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RateStepConfig {
-    /// CPit `signal:<name>` whose rising edge decrements the rate by `step`.
+    /// CPit `signal:<name>` whose rising edge steps down one notch.
     pub minus_signal: String,
-    /// CPit `signal:<name>` whose rising edge increments the rate by `step`.
+    /// CPit `signal:<name>` whose rising edge steps up one notch.
     pub plus_signal: String,
-    /// Positive step size per click (e.g. `2.0`).
+    /// Optional explicit ascending list of rate steps (overrides `step`/`min`/`max`).
+    #[serde(default)]
+    pub steps: Vec<f32>,
+    /// Positive step size per click when `steps` is empty (e.g. `2.0`).
+    #[serde(default)]
     pub step: f32,
-    /// Minimum rate clamp (e.g. `-6.0`).
+    /// Minimum rate clamp when `steps` is empty (e.g. `-6.0`).
+    #[serde(default)]
     pub min: f32,
-    /// Maximum rate clamp (e.g. `6.0`).
+    /// Maximum rate clamp when `steps` is empty (e.g. `6.0`).
+    #[serde(default)]
     pub max: f32,
+}
+
+impl RateStepConfig {
+    /// Returns the next rate after stepping `up` (`true`) or down (`false`) from `current`.
+    pub fn next_rate(&self, current: f32, up: bool) -> f32 {
+        if !self.steps.is_empty() {
+            if up {
+                self.steps
+                    .iter()
+                    .copied()
+                    .find(|&v| v > current + 1e-3)
+                    .unwrap_or_else(|| *self.steps.last().unwrap())
+            } else {
+                self.steps
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&v| v < current - 1e-3)
+                    .unwrap_or_else(|| *self.steps.first().unwrap())
+            }
+        } else {
+            let delta = if up { self.step } else { -self.step };
+            (current + delta).clamp(self.min, self.max)
+        }
+    }
 }
 
 /// Optional double-tap rule on a `mode_signals` trigger to target `hold_below.region` directly.
@@ -571,17 +603,32 @@ impl HudConfig {
                 ));
             }
             if let Some(ref rs) = hold.rate_steps {
-                if !rs.step.is_finite() || rs.step <= 0.0 {
-                    return Err(format!(
-                        "axis_holds.{name}: rate_steps.step ({}) must be finite and > 0",
-                        rs.step
-                    ));
-                }
-                if !rs.min.is_finite() || !rs.max.is_finite() || rs.min >= rs.max {
-                    return Err(format!(
-                        "axis_holds.{name}: rate_steps.min ({}) must be < max ({})",
-                        rs.min, rs.max
-                    ));
+                if !rs.steps.is_empty() {
+                    if rs.steps.len() < 2 {
+                        return Err(format!(
+                            "axis_holds.{name}: rate_steps.steps must have at least 2 entries"
+                        ));
+                    }
+                    for w in rs.steps.windows(2) {
+                        if !w[0].is_finite() || !w[1].is_finite() || w[0] >= w[1] {
+                            return Err(format!(
+                                "axis_holds.{name}: rate_steps.steps must be strictly ascending finite numbers"
+                            ));
+                        }
+                    }
+                } else {
+                    if !rs.step.is_finite() || rs.step <= 0.0 {
+                        return Err(format!(
+                            "axis_holds.{name}: rate_steps.step ({}) must be finite and > 0",
+                            rs.step
+                        ));
+                    }
+                    if !rs.min.is_finite() || !rs.max.is_finite() || rs.min >= rs.max {
+                        return Err(format!(
+                            "axis_holds.{name}: rate_steps.min ({}) must be < max ({})",
+                            rs.min, rs.max
+                        ));
+                    }
                 }
             }
             if let Some(ref dt) = hold.double_tap {
