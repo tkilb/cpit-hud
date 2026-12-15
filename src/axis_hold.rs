@@ -29,6 +29,8 @@ pub struct AxisHoldController {
     cfg: AxisHoldConfig,
     active_target: f32,
     latched_target: Option<f32>,
+    live_direct_rate: Option<f32>,
+    rate_floor: Option<f32>,
     armed: bool,
     last_value: Option<f32>,
     est_rate: f32,
@@ -43,6 +45,8 @@ impl AxisHoldController {
             cfg,
             active_target,
             latched_target: None,
+            live_direct_rate: None,
+            rate_floor: None,
             armed: false,
             last_value: None,
             est_rate: 0.0,
@@ -66,6 +70,38 @@ impl AxisHoldController {
         self.active_target = target;
     }
 
+    /// Switches into direct rate-hold mode at `rate` without disarming or losing trim.
+    ///
+    /// When `rate > 0.0` (positive climb/increase) and the controller has a position `value_region`,
+    /// latches the current measured value as a floor so maneuvers never dip below the starting value.
+    /// Repeat calls with the same `rate` are idempotent and preserve the latched floor.
+    pub fn set_direct_rate(&mut self, rate: f32) {
+        if self.live_direct_rate == Some(rate) {
+            return;
+        }
+        self.live_direct_rate = Some(rate);
+        if rate > 0.0 && !self.cfg.direct_rate {
+            self.rate_floor = self.last_value;
+        } else {
+            self.rate_floor = None;
+        }
+    }
+
+    /// Returns `true` when currently running in live direct rate-hold override mode.
+    pub fn is_direct_rate(&self) -> bool {
+        self.live_direct_rate.is_some()
+    }
+
+    /// Switches back to cascaded value-hold mode, latching the latest measured `value_region` reading.
+    pub fn latch_current_value(&mut self) {
+        self.live_direct_rate = None;
+        self.rate_floor = None;
+        if let Some(v) = self.last_value {
+            self.active_target = v;
+            self.latched_target = Some(v);
+        }
+    }
+
     /// Attempts to arm using the initial HUD `value` reading.
     pub fn try_arm(&mut self, value: Option<f32>) -> Result<(), &'static str> {
         let Some(v) = value else {
@@ -80,6 +116,9 @@ impl AxisHoldController {
         };
         self.armed = true;
         self.last_value = Some(v);
+        if self.live_direct_rate.is_some_and(|r| r > 0.0) && !self.cfg.direct_rate {
+            self.rate_floor = Some(v);
+        }
         self.est_rate = 0.0;
         self.integral = 0.0;
         self.bad_frames = 0;
@@ -140,7 +179,25 @@ impl AxisHoldController {
         self.last_value = Some(v);
         self.bad_frames = 0;
 
-        let rate_err = if self.cfg.direct_rate {
+        let rate_err = if let Some(base_rate) = self.live_direct_rate {
+            // Live direct rate-hold mode (e.g. from `mode_signals`): prefer `direct_rate` if available.
+            let measured_rate = if self.cfg.direct_rate {
+                v
+            } else {
+                direct_rate
+                    .filter(|r| r.is_finite())
+                    .unwrap_or(self.est_rate)
+            };
+            // Floor guard for positive rate modes: if a maneuver dips below the starting value,
+            // boost the commanded climb rate (up to max_pos_rate) to recover immediately.
+            let target_rate = if let Some(floor) = self.rate_floor {
+                let deficit = (floor - v).max(0.0);
+                (base_rate + deficit * self.cfg.flare_gain).min(self.cfg.max_pos_rate)
+            } else {
+                base_rate
+            };
+            target_rate - measured_rate
+        } else if self.cfg.direct_rate {
             // Direct rate-hold mode: `value_region` already reports the controlled rate (e.g. VSI).
             self.active_target - v
         } else {
@@ -218,6 +275,7 @@ mod tests {
             disarm_above: Some(150.0),
             arm_axis_max: None,
             disarm_axis_delta: None,
+            hold_below: None,
             flare_gain: 0.30,
             max_neg_rate: 12.0,
             max_pos_rate: 18.0,
@@ -458,6 +516,64 @@ mod tests {
         assert!(
             (vsi - (-2.0)).abs() < 0.2,
             "expected VSI to settle near -2.0 m/s, got {vsi:.2}"
+        );
+    }
+
+    #[test]
+    fn hybrid_latch_and_direct_rate_switching_holds_latched_altitude() {
+        let mut cfg = sample_cfg();
+        cfg.target = None;
+        cfg.arm_min = -5.0;
+        cfg.arm_max = 10_000.0;
+        cfg.disarm_above = None;
+        cfg.flare_gain = 0.40;
+        cfg.kp = 0.05;
+        cfg.ki = 0.025;
+        cfg.min_output = -0.60;
+        cfg.max_output = 0.60;
+
+        let mut ctrl = AxisHoldController::new(cfg);
+        // Arm in latch mode at 100.0 m ASL -> latches 100.0 m.
+        ctrl.try_arm(Some(100.0)).unwrap();
+        assert!((ctrl.active_target() - 100.0).abs() < 1e-4);
+
+        // If altitude dips to 98.0 m at 0 m/s VSI, controller commands positive climb throttle.
+        let StepOutcome::Command { offset, .. } = ctrl.step(Some(98.0), Some(0.0), 0.05) else {
+            panic!("expected climb command");
+        };
+        assert!(offset > 0.0, "dip below latched ASL should command climb");
+
+        // Switch to direct -2.0 m/s descent -> commands negative throttle even while below 100 m.
+        ctrl.set_direct_rate(-2.0);
+        assert!(ctrl.is_direct_rate());
+        let StepOutcome::Command { offset, .. } = ctrl.step(Some(95.0), Some(0.0), 0.05) else {
+            panic!("expected descent command");
+        };
+        assert!(offset < 0.0, "direct -2.0 m/s should command descent");
+
+        // Latch again at 95.0 m -> active target updates to 95.0 m!
+        ctrl.latch_current_value();
+        assert!(!ctrl.is_direct_rate());
+        assert!((ctrl.active_target() - 95.0).abs() < 1e-4);
+
+        // Switch to direct +2.0 m/s climb -> latches 95.0 m floor; dipping below 95.0 m boosts climb!
+        ctrl.set_direct_rate(2.0);
+        let StepOutcome::Command {
+            offset: at_floor, ..
+        } = ctrl.step(Some(95.0), Some(2.0), 0.05)
+        else {
+            panic!("expected command at floor");
+        };
+        let StepOutcome::Command {
+            offset: below_floor,
+            ..
+        } = ctrl.step(Some(90.0), Some(2.0), 0.05)
+        else {
+            panic!("expected boosted command below floor");
+        };
+        assert!(
+            below_floor > at_floor,
+            "dipping below starting climb altitude should boost climb command ({below_floor} > {at_floor})"
         );
     }
 }

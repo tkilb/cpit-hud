@@ -199,16 +199,60 @@ const fn default_max_wait_ms() -> u64 {
     30_000
 }
 
+const fn default_latch_axis_value() -> f32 {
+    -1.0
+}
+
+/// Optional secondary numeric HUD monitor that latches the controlled axis to a fixed
+/// normalized value (e.g. `-1.0` for 0% idle) once the monitored readout stays `<= threshold`
+/// for `hold_ms` consecutive milliseconds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HoldBelowConfig {
+    /// HUD numeric region to monitor (e.g. secondary altitude/clearance readout).
+    pub region: Region,
+    /// Optional number of leading non-numeric spans to strip (e.g. `2` for `R[1.0m]`).
+    #[serde(default)]
+    pub strip_prefix: usize,
+    /// Optional number of trailing non-numeric spans to strip (e.g. `2` for `m]`).
+    #[serde(default)]
+    pub strip_suffix: usize,
+    /// Threshold value: hold timer runs while `measured <= threshold`.
+    pub threshold: f32,
+    /// Consecutive duration in ms the reading must stay `<= threshold` before latching.
+    pub hold_ms: u64,
+    /// Normalized virtual axis value (`-1.0..=1.0`) to hold once latched (default `-1.0`).
+    #[serde(default = "default_latch_axis_value")]
+    pub latch_axis_value: f32,
+}
+
+/// Keyword mode for `AxisHoldConfig::mode_signals`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModeKeyword {
+    /// Latch the current `value_region` reading and hold it via the cascaded value-to-rate loop.
+    Latch,
+}
+
+/// Target mode for an entry in `AxisHoldConfig::mode_signals`.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ModeTarget {
+    /// Hold a direct rate setpoint (e.g. `-2.0` or `2.0`).
+    Rate(f32),
+    /// Keyword mode (e.g. `latch`).
+    Keyword(ModeKeyword),
+}
+
 /// Generic closed-loop HUD numeric controller driving an additive CPit virtual axis offset.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AxisHoldConfig {
     /// Optional CPit `signal:<name>` that arms/runs this controller while active and disarms on off.
     #[serde(default)]
     pub signal: Option<String>,
-    /// Optional map of `<cpit_signal_name> -> <target_value>` for idempotent multi-mode arming/switching.
+    /// Optional map of `<cpit_signal_name> -> <target_value | latch>` for idempotent multi-mode arming/switching.
     /// Rising edges arm (if off) or update the live target (if on) without ever toggling off; falling edges are ignored.
     #[serde(default)]
-    pub mode_signals: BTreeMap<String, f32>,
+    pub mode_signals: BTreeMap<String, ModeTarget>,
     /// CPit virtual axis target (e.g. `joy_axis:ABS_Y`).
     pub axis: String,
     /// Invert output sign if positive axis values reduce the measured HUD value.
@@ -269,6 +313,10 @@ pub struct AxisHoldConfig {
     /// position before immediately hard-disarming and zeroing the axis with no auto-rearm.
     #[serde(default)]
     pub disarm_axis_delta: Option<f32>,
+    /// Optional secondary numeric HUD monitor that latches the axis to `latch_axis_value`
+    /// after remaining `<= threshold` for `hold_ms` ms (keeping breakout and mode_signals live).
+    #[serde(default)]
+    pub hold_below: Option<HoldBelowConfig>,
     /// Proportional flare gain (`target_rate = clamp((target - value) * flare_gain, -max_neg_rate, max_pos_rate)`).
     #[serde(default = "default_flare_gain")]
     pub flare_gain: f32,
@@ -476,11 +524,13 @@ impl HudConfig {
                     "axis_holds.{name}: must specify `signal` or non-empty `mode_signals`"
                 ));
             }
-            for (sig, &val) in &hold.mode_signals {
-                if !val.is_finite() {
-                    return Err(format!(
-                        "axis_holds.{name}: mode_signals.{sig} target must be finite"
-                    ));
+            for (sig, &mode) in &hold.mode_signals {
+                if let ModeTarget::Rate(val) = mode {
+                    if !val.is_finite() {
+                        return Err(format!(
+                            "axis_holds.{name}: mode_signals.{sig} target must be finite"
+                        ));
+                    }
                 }
             }
             if let Some(max_ax) = hold.arm_axis_max {
@@ -494,6 +544,25 @@ impl HudConfig {
                 if !delta.is_finite() || delta <= 0.0 || delta > 2.0 {
                     return Err(format!(
                         "axis_holds.{name}: disarm_axis_delta ({delta}) must be in (0.0, 2.0]"
+                    ));
+                }
+            }
+            if let Some(ref hb) = hold.hold_below {
+                if !hb.threshold.is_finite() {
+                    return Err(format!(
+                        "axis_holds.{name}: hold_below.threshold must be finite"
+                    ));
+                }
+                if hb.hold_ms == 0 {
+                    return Err(format!(
+                        "axis_holds.{name}: hold_below.hold_ms must be >= 1"
+                    ));
+                }
+                if !hb.latch_axis_value.is_finite() || !(-1.0..=1.0).contains(&hb.latch_axis_value)
+                {
+                    return Err(format!(
+                        "axis_holds.{name}: hold_below.latch_axis_value ({}) must be in -1.0..=1.0",
+                        hb.latch_axis_value
                     ));
                 }
             }
@@ -635,7 +704,7 @@ signals:
 axis_holds:
   rate_assist:
     mode_signals:
-      rate_zero: 0.0
+      rate_zero: latch
       rate_down: -2.0
       rate_up: 2.0
     axis: joy_axis:ABS_THROTTLE

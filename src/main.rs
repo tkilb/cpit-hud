@@ -7,7 +7,7 @@ mod vision;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 
 use crate::axis_hold::{AxisHoldController, StepOutcome};
-use crate::config::{AxisHoldConfig, ColorMaskConfig, HudConfig, Region, ReturnToConfig};
+use crate::config::{
+    AxisHoldConfig, ColorMaskConfig, HudConfig, ModeKeyword, ModeTarget, Region, ReturnToConfig,
+};
 use crate::digits::{extract_glyph_crops, glyph_filename, GlyphSet};
 use crate::ipc::{
     default_socket_path, read_frame, CpitClient, TelemetryEvent, TelemetrySnapshot,
@@ -317,6 +319,27 @@ fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
                 println!("  - '{ch}': IoU = {score:.3}");
             }
         }
+
+        if let Some(ref hb) = hold.hold_below {
+            let hb_region = hb.region.offset(ox, oy);
+            let t3 = Instant::now();
+            let hb_img = capture_region(hb_region)?;
+            let hb_cap_ms = t3.elapsed().as_secs_f64() * 1000.0;
+            let hb_read = glyphs.read_number_trimmed(&hb_img, hb.strip_prefix, hb.strip_suffix);
+            println!(
+                "[axis_hold:{name}] hold_below Capture: {:.2} ms | Region: {} | text='{}' -> {:?} (<= {} for {} ms -> latch {:+.2})",
+                hb_cap_ms,
+                hb_region.grim_geometry(),
+                hb_read.text,
+                hb_read.value,
+                hb.threshold,
+                hb.hold_ms,
+                hb.latch_axis_value
+            );
+            for (ch, score) in &hb_read.glyphs {
+                println!("  - '{ch}': IoU = {score:.3}");
+            }
+        }
     }
 
     Ok(())
@@ -327,6 +350,7 @@ struct RunningAxisHold {
     alive: Arc<AtomicBool>,
     use_alt_target: Arc<AtomicBool>,
     live_target_bits: Arc<AtomicU32>,
+    mode_gen: Arc<AtomicU64>,
     axis: String,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -336,9 +360,13 @@ impl RunningAxisHold {
         self.alive.load(Ordering::SeqCst)
     }
 
-    fn set_live_target(&self, target: f32) {
-        self.live_target_bits
-            .store(target.to_bits(), Ordering::SeqCst);
+    fn set_live_mode(&self, mode: ModeTarget) {
+        let bits = match mode {
+            ModeTarget::Rate(r) => r.to_bits(),
+            ModeTarget::Keyword(ModeKeyword::Latch) => f32::INFINITY.to_bits(),
+        };
+        self.live_target_bits.store(bits, Ordering::SeqCst);
+        self.mode_gen.fetch_add(1, Ordering::SeqCst);
     }
 
     fn stop_and_zero(&mut self, client: &CpitClient) {
@@ -355,6 +383,51 @@ struct AliveGuard(Arc<AtomicBool>);
 impl Drop for AliveGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Pure tracker for `AxisHoldConfig::hold_below`.
+struct HoldBelowTracker {
+    threshold: f32,
+    hold_dur: Duration,
+    below_since: Option<Instant>,
+    latched: bool,
+}
+
+impl HoldBelowTracker {
+    fn new(threshold: f32, hold_ms: u64) -> Self {
+        Self {
+            threshold,
+            hold_dur: Duration::from_millis(hold_ms),
+            below_since: None,
+            latched: false,
+        }
+    }
+
+    /// Updates the tracker with the latest parsed reading at `now`.
+    /// Returns `true` on the tick that transitions into the latched state.
+    fn update(&mut self, reading: Option<f32>, now: Instant) -> bool {
+        if self.latched {
+            return false;
+        }
+        let Some(v) = reading.filter(|x| x.is_finite()) else {
+            return false;
+        };
+        if v <= self.threshold {
+            let since = *self.below_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= self.hold_dur {
+                self.latched = true;
+                return true;
+            }
+        } else {
+            self.below_since = None;
+        }
+        false
+    }
+
+    fn reset(&mut self) {
+        self.below_since = None;
+        self.latched = false;
     }
 }
 
@@ -406,6 +479,7 @@ fn spawn_axis_hold_worker(
     name: String,
     socket_path: PathBuf,
     cfg: AxisHoldConfig,
+    initial_mode: Option<ModeTarget>,
     glyphs: Arc<GlyphSet>,
     window_relative: bool,
     verbose: bool,
@@ -416,18 +490,31 @@ fn spawn_axis_hold_worker(
     let worker_alive = Arc::clone(&alive);
     let use_alt_target = Arc::new(AtomicBool::new(false));
     let worker_alt = Arc::clone(&use_alt_target);
-    let live_target_bits = Arc::new(AtomicU32::new(f32::NAN.to_bits()));
+    let init_bits = match initial_mode {
+        Some(ModeTarget::Rate(r)) => r.to_bits(),
+        Some(ModeTarget::Keyword(ModeKeyword::Latch)) => f32::INFINITY.to_bits(),
+        None => f32::NAN.to_bits(),
+    };
+    let live_target_bits = Arc::new(AtomicU32::new(init_bits));
     let worker_live_target = Arc::clone(&live_target_bits);
+    let mode_gen = Arc::new(AtomicU64::new(0));
+    let worker_mode_gen = Arc::clone(&mode_gen);
     let axis = cfg.axis.clone();
 
     let handle = thread::spawn(move || {
         let _alive_guard = AliveGuard(worker_alive);
         let client = CpitClient::new(&socket_path);
         let mut ctrl = AxisHoldController::new(cfg.clone());
+        if let Some(ModeTarget::Rate(r)) = initial_mode {
+            ctrl.set_direct_rate(r);
+        }
         let period = Duration::from_secs_f64(1.0 / f64::from(cfg.poll_hz));
 
         // Optional physical/base axis arming gate & initial position latch for breakout detection.
-        let armed_base_axis = if cfg.arm_axis_max.is_some() || cfg.disarm_axis_delta.is_some() {
+        let armed_base_axis = if cfg.arm_axis_max.is_some()
+            || cfg.disarm_axis_delta.is_some()
+            || cfg.hold_below.is_some()
+        {
             match client.get_axis(&cfg.axis) {
                 Ok(base_val) => {
                     if let Some(max_val) = cfg.arm_axis_max {
@@ -503,11 +590,80 @@ fn spawn_axis_hold_worker(
         );
 
         let mut last_tick = Instant::now();
+        let mut last_mode_gen = worker_mode_gen.load(Ordering::SeqCst);
+        let mut hold_below_tracker = cfg
+            .hold_below
+            .as_ref()
+            .map(|hb| HoldBelowTracker::new(hb.threshold, hb.hold_ms));
 
         while !worker_stop.load(Ordering::SeqCst) {
             let loop_start = Instant::now();
             let dt_s = last_tick.elapsed().as_secs_f32().max(1e-3);
             last_tick = loop_start;
+
+            // Optional physical/base axis query for breakout detection and latched-idle offset math.
+            let mut cur_base_axis = armed_base_axis;
+            if cfg.disarm_axis_delta.is_some()
+                || hold_below_tracker.as_ref().is_some_and(|t| t.latched)
+            {
+                match client.get_axis(&cfg.axis) {
+                    Ok(cur_base) => {
+                        cur_base_axis = Some(cur_base);
+                        if let (Some(delta_lim), Some(armed_base)) =
+                            (cfg.disarm_axis_delta, armed_base_axis)
+                        {
+                            if (cur_base - armed_base).abs() >= delta_lim {
+                                eprintln!(
+                                    "[cpit-hud] axis_hold '{name}' disarmed by {} movement ({armed_base:+.3} -> {cur_base:+.3}, delta {:.3} >= {delta_lim:.3})",
+                                    cfg.axis,
+                                    (cur_base - armed_base).abs()
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[cpit-hud] axis_hold '{name}' disarmed: failed to query {}: {e}",
+                            cfg.axis
+                        );
+                        break;
+                    }
+                }
+            }
+
+            let cur_mode_gen = worker_mode_gen.load(Ordering::SeqCst);
+            let mode_changed = cur_mode_gen != last_mode_gen;
+            let mut just_unlatched = false;
+            if mode_changed {
+                last_mode_gen = cur_mode_gen;
+                if let Some(ref mut tracker) = hold_below_tracker {
+                    if tracker.latched {
+                        tracker.reset();
+                        just_unlatched = true;
+                        eprintln!(
+                            "[cpit-hud] axis_hold '{name}' unlatched by mode signal; resuming control"
+                        );
+                    }
+                }
+            }
+
+            // While latched by `hold_below`, keep virtual axis pinned to `latch_axis_value`
+            // (with deadman TTL) without running OCR or the PI loop.
+            if let (Some(ref hb), Some(ref tracker)) = (&cfg.hold_below, &hold_below_tracker) {
+                if tracker.latched {
+                    let base = cur_base_axis.unwrap_or(0.0);
+                    let offset = (hb.latch_axis_value - base).clamp(-2.0, 2.0);
+                    if let Err(e) = client.axis_offset(&cfg.axis, offset, cfg.ttl_ms) {
+                        eprintln!("[cpit-hud] axis_hold '{name}' IPC error while latched: {e}");
+                        break;
+                    }
+                    if let Some(rem) = period.checked_sub(loop_start.elapsed()) {
+                        thread::sleep(rem);
+                    }
+                    continue;
+                }
+            }
 
             if window_relative && last_origin_refresh.elapsed() >= Duration::from_secs(1) {
                 win_origin = active_window_origin();
@@ -537,35 +693,52 @@ fn spawn_axis_hold_worker(
             });
             let direct_rate = rate_read.as_ref().and_then(|r| r.value);
 
+            // Optional secondary `hold_below` monitor check.
+            if let (Some(ref hb), Some(ref mut tracker)) =
+                (&cfg.hold_below, &mut hold_below_tracker)
+            {
+                let hb_val = capture_region(hb.region.offset(win_origin.0, win_origin.1))
+                    .ok()
+                    .and_then(|img| {
+                        glyphs
+                            .read_number_trimmed(&img, hb.strip_prefix, hb.strip_suffix)
+                            .value
+                    });
+                if tracker.update(hb_val, Instant::now()) {
+                    eprintln!(
+                        "[cpit-hud] axis_hold '{name}' latching {} to {:+.2} (monitor {:?} <= {} for {} ms)",
+                        cfg.axis, hb.latch_axis_value, hb_val, hb.threshold, hb.hold_ms
+                    );
+                    let base = cur_base_axis.unwrap_or(0.0);
+                    let offset = (hb.latch_axis_value - base).clamp(-2.0, 2.0);
+                    if let Err(e) = client.axis_offset(&cfg.axis, offset, cfg.ttl_ms) {
+                        eprintln!("[cpit-hud] axis_hold '{name}' IPC error on latch: {e}");
+                        break;
+                    }
+                    if let Some(rem) = period.checked_sub(loop_start.elapsed()) {
+                        thread::sleep(rem);
+                    }
+                    continue;
+                }
+            }
+
             if worker_stop.load(Ordering::SeqCst) {
                 break;
             }
 
-            // Optional relative physical/base axis movement breakout (hard-disarm, no auto-rearm).
-            if let (Some(delta_lim), Some(armed_base)) = (cfg.disarm_axis_delta, armed_base_axis) {
-                match client.get_axis(&cfg.axis) {
-                    Ok(cur_base) if (cur_base - armed_base).abs() >= delta_lim => {
-                        eprintln!(
-                            "[cpit-hud] axis_hold '{name}' disarmed by {} movement ({armed_base:+.3} -> {cur_base:+.3}, delta {:.3} >= {delta_lim:.3})",
-                            cfg.axis,
-                            (cur_base - armed_base).abs()
-                        );
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        eprintln!(
-                            "[cpit-hud] axis_hold '{name}' disarmed: failed to query {}: {e}",
-                            cfg.axis
-                        );
-                        break;
-                    }
-                }
-            }
-
             let live_t = f32::from_bits(worker_live_target.load(Ordering::SeqCst));
-            if live_t.is_finite() {
-                ctrl.set_target(live_t);
+            if live_t.is_infinite() {
+                // `latch` mode: only re-latch when transitioning from direct-rate or unlatching
+                // from `hold_below` (repeat presses while already latched are idempotent).
+                if mode_changed && (ctrl.is_direct_rate() || just_unlatched) {
+                    ctrl.latch_current_value();
+                    eprintln!(
+                        "[cpit-hud] axis_hold '{name}' latched value -> {:.1}",
+                        ctrl.active_target()
+                    );
+                }
+            } else if live_t.is_finite() {
+                ctrl.set_direct_rate(live_t);
             } else if let Some(alt_t) = cfg.alt_target {
                 let base_t = cfg.target.unwrap_or_else(|| ctrl.active_target());
                 let active_target = if worker_alt.load(Ordering::Relaxed) {
@@ -664,6 +837,7 @@ fn spawn_axis_hold_worker(
         alive,
         use_alt_target,
         live_target_bits,
+        mode_gen,
         axis,
         handle: Some(handle),
     }
@@ -681,8 +855,8 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
     let mut hold_by_name: BTreeMap<String, (AxisHoldConfig, Arc<GlyphSet>)> = BTreeMap::new();
     // Map primary hold/toggle signal -> controller name
     let mut signal_to_hold: BTreeMap<String, String> = BTreeMap::new();
-    // Map idempotent mode signal -> (controller name, target value)
-    let mut mode_signal_to_hold: BTreeMap<String, (String, f32)> = BTreeMap::new();
+    // Map idempotent mode signal -> (controller name, ModeTarget)
+    let mut mode_signal_to_hold: BTreeMap<String, (String, ModeTarget)> = BTreeMap::new();
     // Map alt-target toggle signal -> controller name
     let mut alt_signal_to_hold: BTreeMap<String, String> = BTreeMap::new();
     // Map external disarm signal -> list of controller names
@@ -801,6 +975,7 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
                         hold_name.clone(),
                         socket_path.to_path_buf(),
                         hold_cfg.clone(),
+                        None,
                         Arc::clone(glyphs),
                         cfg.window_relative,
                         verbose,
@@ -821,21 +996,22 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
                     .is_some_and(RunningAxisHold::is_alive);
                 if already_running {
                     if let Some(running) = active_holds.get(hold_name) {
-                        running.set_live_target(*mode_target);
+                        running.set_live_mode(*mode_target);
                         eprintln!(
-                            "[cpit-hud] axis_hold '{hold_name}' mode -> {mode_target:+.1} (via '{name}')"
+                            "[cpit-hud] axis_hold '{hold_name}' mode -> {mode_target:?} (via '{name}')"
                         );
                     }
                 } else if let Some((hold_cfg, glyphs)) = hold_by_name.get(hold_name) {
                     if let Some(mut dead) = active_holds.remove(hold_name) {
                         dead.stop_and_zero(&client);
                     }
-                    let mut cfg_with_target = hold_cfg.clone();
-                    cfg_with_target.target = Some(*mode_target);
+                    let mut cfg_for_mode = hold_cfg.clone();
+                    cfg_for_mode.target = None;
                     let running = spawn_axis_hold_worker(
                         hold_name.clone(),
                         socket_path.to_path_buf(),
-                        cfg_with_target,
+                        cfg_for_mode,
+                        Some(*mode_target),
                         Arc::clone(glyphs),
                         cfg.window_relative,
                         verbose,
@@ -1652,5 +1828,29 @@ mod tests {
         );
         assert!(pending.is_none());
         assert_eq!(io.taps.borrow().len(), 0);
+    }
+
+    #[test]
+    fn hold_below_tracker_latches_after_duration_and_resets_above_threshold() {
+        let mut tracker = HoldBelowTracker::new(1.0, 3_000);
+        let t0 = Instant::now();
+
+        assert!(!tracker.update(Some(2.5), t0));
+        assert!(!tracker.update(Some(1.0), t0 + Duration::from_millis(100)));
+        // Brief climb above 1.0 resets the 3s timer.
+        assert!(!tracker.update(Some(1.2), t0 + Duration::from_millis(2_000)));
+        assert!(!tracker.update(Some(0.8), t0 + Duration::from_millis(2_500)));
+        // Unreadable frame does not prematurely latch.
+        assert!(!tracker.update(None, t0 + Duration::from_millis(5_600)));
+        // Still below at +2.9s -> not yet latched.
+        assert!(!tracker.update(Some(0.7), t0 + Duration::from_millis(5_400)));
+        // Reaches full 3.0s at +5.5s -> latches!
+        assert!(tracker.update(Some(0.6), t0 + Duration::from_millis(5_500)));
+        assert!(tracker.latched);
+        // Subsequent ticks return false (already latched).
+        assert!(!tracker.update(Some(0.6), t0 + Duration::from_millis(6_000)));
+        // Explicit reset unlatches cleanly.
+        tracker.reset();
+        assert!(!tracker.latched);
     }
 }
