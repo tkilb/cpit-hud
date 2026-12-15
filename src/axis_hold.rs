@@ -356,6 +356,7 @@ mod tests {
             arm_min: 2.0,
             arm_max: 100.0,
             disarm_above: Some(150.0),
+            arm_axis_min: None,
             arm_axis_max: None,
             disarm_axis_delta: None,
             hold_below: None,

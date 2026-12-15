@@ -346,6 +346,9 @@ pub struct AxisHoldConfig {
     /// Optional upper safety ceiling: auto-disarms if exceeded while active.
     #[serde(default)]
     pub disarm_above: Option<f32>,
+    /// Optional minimum physical/base axis value (`-1.0..=1.0`, queried from CPit) allowed to arm.
+    #[serde(default)]
+    pub arm_axis_min: Option<f32>,
     /// Optional maximum physical/base axis value (`-1.0..=1.0`, queried from CPit) allowed to arm.
     #[serde(default)]
     pub arm_axis_max: Option<f32>,
@@ -608,10 +611,24 @@ impl HudConfig {
                     }
                 }
             }
+            if let Some(min_ax) = hold.arm_axis_min {
+                if !min_ax.is_finite() || !(-1.0..=1.0).contains(&min_ax) {
+                    return Err(format!(
+                        "axis_holds.{name}: arm_axis_min ({min_ax}) must be in -1.0..=1.0"
+                    ));
+                }
+            }
             if let Some(max_ax) = hold.arm_axis_max {
                 if !max_ax.is_finite() || !(-1.0..=1.0).contains(&max_ax) {
                     return Err(format!(
                         "axis_holds.{name}: arm_axis_max ({max_ax}) must be in -1.0..=1.0"
+                    ));
+                }
+            }
+            if let (Some(min_ax), Some(max_ax)) = (hold.arm_axis_min, hold.arm_axis_max) {
+                if min_ax > max_ax {
+                    return Err(format!(
+                        "axis_holds.{name}: arm_axis_min ({min_ax}) must be <= arm_axis_max ({max_ax})"
                     ));
                 }
             }
@@ -656,11 +673,11 @@ impl HudConfig {
                 ));
             }
             if hold.min_output > hold.max_output
-                || !(-1.0..=1.0).contains(&hold.min_output)
-                || !(-1.0..=1.0).contains(&hold.max_output)
+                || !(-2.0..=2.0).contains(&hold.min_output)
+                || !(-2.0..=2.0).contains(&hold.max_output)
             {
                 return Err(format!(
-                    "axis_holds.{name}: min_output..=max_output ({}..={}) must lie in -1.0..=1.0",
+                    "axis_holds.{name}: min_output..=max_output ({}..={}) must lie in -2.0..=2.0",
                     hold.min_output, hold.max_output
                 ));
             }

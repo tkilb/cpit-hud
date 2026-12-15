@@ -526,25 +526,26 @@ fn spawn_axis_hold_worker(
     let handle = thread::spawn(move || {
         let _alive_guard = AliveGuard(worker_alive);
         let client = CpitClient::new(&socket_path);
-        let mut ctrl = AxisHoldController::new(cfg.clone());
-        let mut use_monitor_source = false;
-        match initial_mode {
-            LiveModeCmd::Rate(r) => ctrl.set_direct_rate(r),
-            LiveModeCmd::MonitorTarget(t) => {
-                use_monitor_source = true;
-                ctrl.switch_source_target(t);
-            }
-            LiveModeCmd::Latch | LiveModeCmd::None => {}
-        }
+        let mut cfg = cfg;
         let period = Duration::from_secs_f64(1.0 / f64::from(cfg.poll_hz));
 
         // Optional physical/base axis arming gate & initial position latch for breakout detection.
-        let armed_base_axis = if cfg.arm_axis_max.is_some()
+        let armed_base_axis = if cfg.arm_axis_min.is_some()
+            || cfg.arm_axis_max.is_some()
             || cfg.disarm_axis_delta.is_some()
             || cfg.hold_below.is_some()
         {
             match client.get_axis(&cfg.axis) {
                 Ok(base_val) => {
+                    if let Some(min_val) = cfg.arm_axis_min {
+                        if base_val < min_val {
+                            eprintln!(
+                                "[cpit-hud] axis_hold '{name}' refused to arm: base {}={base_val:+.3} < arm_axis_min {min_val:+.3}",
+                                cfg.axis
+                            );
+                            return;
+                        }
+                    }
                     if let Some(max_val) = cfg.arm_axis_max {
                         if base_val > max_val {
                             eprintln!(
@@ -553,6 +554,23 @@ fn spawn_axis_hold_worker(
                             );
                             return;
                         }
+                    }
+                    // Bound effective offset clamps to the true [-1.0 - base, +1.0 - base] travel
+                    // so anti-windup stops cleanly at exact 0% and 100% virtual axis limits.
+                    let (min_eff, max_eff) = if cfg.invert {
+                        (
+                            cfg.min_output.max(base_val - 1.0),
+                            cfg.max_output.min(base_val + 1.0),
+                        )
+                    } else {
+                        (
+                            cfg.min_output.max(-1.0 - base_val),
+                            cfg.max_output.min(1.0 - base_val),
+                        )
+                    };
+                    if min_eff <= max_eff {
+                        cfg.min_output = min_eff;
+                        cfg.max_output = max_eff;
                     }
                     Some(base_val)
                 }
@@ -567,6 +585,17 @@ fn spawn_axis_hold_worker(
         } else {
             None
         };
+
+        let mut ctrl = AxisHoldController::new(cfg.clone());
+        let mut use_monitor_source = false;
+        match initial_mode {
+            LiveModeCmd::Rate(r) => ctrl.set_direct_rate(r),
+            LiveModeCmd::MonitorTarget(t) => {
+                use_monitor_source = true;
+                ctrl.switch_source_target(t);
+            }
+            LiveModeCmd::Latch | LiveModeCmd::None => {}
+        }
 
         // Initial arming check against value_region, retrying briefly if the HUD
         // is momentarily unreadable (e.g. a HUD element crossing the digits).
