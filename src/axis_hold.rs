@@ -239,12 +239,15 @@ impl AxisHoldController {
         }
 
         let (measured_rate, rate_err) = if let Some(base_rate) = self.live_direct_rate {
-            // Live direct rate-hold mode (e.g. from `mode_signals`): prefer `direct_rate` if available.
+            // Live direct rate-hold mode (e.g. from `mode_signals`): prefer `direct_rate` if available;
+            // on a single missed rate frame, hold `last_measured_rate` before falling back to `est_rate`
+            // so a 1-frame OCR glitch never causes a sudden thrust/pitch drop.
             let measured_rate = if self.cfg.direct_rate {
                 v
             } else {
                 direct_rate
                     .filter(|r| r.is_finite())
+                    .or(self.last_measured_rate)
                     .unwrap_or(self.est_rate)
             };
             // Floor guard for positive rate modes: if a maneuver dips below the starting value,
@@ -262,6 +265,7 @@ impl AxisHoldController {
         } else {
             let measured_rate = direct_rate
                 .filter(|r| r.is_finite())
+                .or(self.last_measured_rate)
                 .unwrap_or(self.est_rate);
 
             // 4. Outer proportional flare curve: target_rate = clamp((target - v) * flare_gain, -max_neg, +max_pos).
