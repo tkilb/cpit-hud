@@ -436,6 +436,17 @@ pub struct AxisHoldConfig {
     /// while the signal remains active. Ceiling disarms (`disarm_above`) still hard-disarm.
     #[serde(default)]
     pub rearm_on_occlusion: bool,
+    /// Optional normalized virtual axis value (`-1.0..=1.0`) to hold as a crash-safety failsafe
+    /// if the controller fails to arm, becomes occluded, or hits a safety disarm (instead of
+    /// zeroing the offset). Immediately zeroes on manual breakout (`disarm_axis_delta`),
+    /// `disarm_signals`, signal off, profile switch, or stop; does not affect `hold_below`.
+    #[serde(default)]
+    pub failsafe_axis_value: Option<f32>,
+    /// Optional vertical search margin in pixels (`0..=400`, default `0`) for tracking a rigid
+    /// stack of HUD numeric regions (`value_region` / `rate_region` / `hold_below.region`) when
+    /// camera pitch, FOV, or head-bob shifts the HUD vertically.
+    #[serde(default)]
+    pub search_y_margin: u32,
 }
 
 /// Optional post-release state-return rule on a discrete `SignalRule`.
@@ -756,6 +767,19 @@ impl HudConfig {
                     "axis_holds.{name}: alt_target and alt_target_signal must be set together"
                 ));
             }
+            if let Some(fs_val) = hold.failsafe_axis_value {
+                if !fs_val.is_finite() || !(-1.0..=1.0).contains(&fs_val) {
+                    return Err(format!(
+                        "axis_holds.{name}: failsafe_axis_value ({fs_val}) must be in -1.0..=1.0"
+                    ));
+                }
+            }
+            if hold.search_y_margin > 400 {
+                return Err(format!(
+                    "axis_holds.{name}: search_y_margin ({}) must be <= 400",
+                    hold.search_y_margin
+                ));
+            }
         }
 
         Ok(cfg)
@@ -914,6 +938,40 @@ axis_holds:
     arm_min: -50.0
     arm_max: 50.0
     disarm_axis_delta: 0.0
+"#,
+        )
+        .is_err());
+
+        // Accept valid failsafe_axis_value and reject out-of-range values.
+        let fs_ok = load_yaml(
+            r#"
+axis_holds:
+  safe_hold:
+    mode_signals: { a: 0.0 }
+    axis: joy_axis:ABS_THROTTLE
+    value_region: { x: 10, y: 10, w: 100, h: 20 }
+    glyphs_dir: digits
+    arm_min: -50.0
+    arm_max: 50.0
+    failsafe_axis_value: 0.80
+"#,
+        )
+        .expect("valid failsafe_axis_value");
+        assert_eq!(
+            fs_ok.axis_holds["safe_hold"].failsafe_axis_value,
+            Some(0.80)
+        );
+        assert!(load_yaml(
+            r#"
+axis_holds:
+  broken:
+    mode_signals: { a: 0.0 }
+    axis: joy_axis:ABS_THROTTLE
+    value_region: { x: 10, y: 10, w: 100, h: 20 }
+    glyphs_dir: digits
+    arm_min: -50.0
+    arm_max: 50.0
+    failsafe_axis_value: 1.5
 "#,
         )
         .is_err());

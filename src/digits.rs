@@ -160,6 +160,52 @@ pub fn segment_line(mask: &BinaryMask) -> Option<(u32, u32, Vec<GlyphSpan>)> {
     Some((line_top, line_bottom, spans))
 }
 
+/// Scans horizontal rows of `mask` and returns the vertical center `y` of each contiguous
+/// text-like foreground band whose height lies in `min_h..=max_h` and whose rows contain at
+/// least `min_row_pixels` foreground pixels.
+pub fn find_line_band_centers(
+    mask: &BinaryMask,
+    min_h: u32,
+    max_h: u32,
+    min_row_pixels: usize,
+) -> Vec<i32> {
+    let w = mask.width as usize;
+    let h = mask.height as usize;
+    let mut centers = Vec::new();
+    if w == 0 || h == 0 || mask.active_pixels < MIN_GLYPH_PIXELS {
+        return centers;
+    }
+
+    let mut in_band = false;
+    let mut start_y = 0usize;
+    for y in 0..h {
+        let row_off = y * w;
+        let row_px = mask.bits[row_off..row_off + w]
+            .iter()
+            .filter(|&&b| b)
+            .count();
+        if row_px >= min_row_pixels {
+            if !in_band {
+                in_band = true;
+                start_y = y;
+            }
+        } else if in_band {
+            let band_h = (y - start_y) as u32;
+            if band_h >= min_h && band_h <= max_h {
+                centers.push(((start_y + y - 1) / 2) as i32);
+            }
+            in_band = false;
+        }
+    }
+    if in_band {
+        let band_h = (h - start_y) as u32;
+        if band_h >= min_h && band_h <= max_h {
+            centers.push(((start_y + h - 1) / 2) as i32);
+        }
+    }
+    centers
+}
+
 /// Crops each segmented glyph in `img` using the full line height (`line_top..=line_bottom`)
 /// so punctuation like `-` and `.` preserve their vertical alignment within the line.
 pub fn extract_glyph_crops(img: &PpmImage, mask_cfg: &ColorMaskConfig) -> Vec<PpmImage> {
@@ -276,6 +322,19 @@ impl GlyphSet {
             min_score,
             templates,
         })
+    }
+
+    /// Scans `img` using this glyph set's color mask and returns vertical center `y` coordinates
+    /// of contiguous text-like foreground bands (height in `min_h..=max_h`).
+    pub fn find_line_bands(
+        &self,
+        img: &PpmImage,
+        min_h: u32,
+        max_h: u32,
+        min_row_pixels: usize,
+    ) -> Vec<i32> {
+        let mask = BinaryMask::from_ppm(img, &self.mask_cfg);
+        find_line_band_centers(&mask, min_h, max_h, min_row_pixels)
     }
 
     #[cfg(test)]

@@ -276,69 +276,52 @@ fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
 
     for (name, hold) in &cfg.axis_holds {
         let glyphs = &hold_glyphs[name];
-        let val_region = hold.value_region.offset(ox, oy);
         let t0 = Instant::now();
-        let val_img = capture_region(val_region)?;
-        let cap_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-        let t1 = Instant::now();
-        let val_read =
-            glyphs.read_number_trimmed(&val_img, hold.value_strip_prefix, hold.value_strip_suffix);
-        let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
-
-        println!(
-            "[axis_hold:{name}] value Capture: {:.2} ms | Parse: {:.2} ms | Region: {} | text='{}' -> {:?}",
-            cap_ms,
-            parse_ms,
-            val_region.grim_geometry(),
-            val_read.text,
-            val_read.value
-        );
-        for (ch, score) in &val_read.glyphs {
-            println!("  - '{ch}': IoU = {score:.3}");
-        }
-
-        if let Some(rate_region) = hold.rate_region {
-            let rate_region = rate_region.offset(ox, oy);
-            let t2 = Instant::now();
-            let rate_img = capture_region(rate_region)?;
-            let r_cap_ms = t2.elapsed().as_secs_f64() * 1000.0;
-            let rate_read = glyphs.read_number_trimmed(
-                &rate_img,
-                hold.rate_strip_prefix,
-                hold.rate_strip_suffix,
-            );
+        let mut tracked_dy = 0i32;
+        if let Some((val_read, rate_read, mon_read)) =
+            read_hold_regions_tracked(hold, glyphs, (ox, oy), &mut tracked_dy)
+        {
+            let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let val_region = hold.value_region.offset(ox, oy + tracked_dy);
             println!(
-                "[axis_hold:{name}] rate  Capture: {:.2} ms | Region: {} | text='{}' -> {:?}",
-                r_cap_ms,
-                rate_region.grim_geometry(),
-                rate_read.text,
-                rate_read.value
+                "[axis_hold:{name}] value Capture+Parse: {:.2} ms | dy={tracked_dy:+} | Region: {} | text='{}' -> {:?}",
+                total_ms,
+                val_region.grim_geometry(),
+                val_read.text,
+                val_read.value
             );
-            for (ch, score) in &rate_read.glyphs {
+            for (ch, score) in &val_read.glyphs {
                 println!("  - '{ch}': IoU = {score:.3}");
             }
-        }
-
-        if let Some(ref hb) = hold.hold_below {
-            let hb_region = hb.region.offset(ox, oy);
-            let t3 = Instant::now();
-            let hb_img = capture_region(hb_region)?;
-            let hb_cap_ms = t3.elapsed().as_secs_f64() * 1000.0;
-            let hb_read = glyphs.read_number_trimmed(&hb_img, hb.strip_prefix, hb.strip_suffix);
-            println!(
-                "[axis_hold:{name}] hold_below Capture: {:.2} ms | Region: {} | text='{}' -> {:?} (<= {} for {} ms -> latch {:+.2})",
-                hb_cap_ms,
-                hb_region.grim_geometry(),
-                hb_read.text,
-                hb_read.value,
-                hb.threshold,
-                hb.hold_ms,
-                hb.latch_axis_value
-            );
-            for (ch, score) in &hb_read.glyphs {
-                println!("  - '{ch}': IoU = {score:.3}");
+            if let (Some(rate_region), Some(rate_read)) = (hold.rate_region, rate_read) {
+                let rate_region = rate_region.offset(ox, oy + tracked_dy);
+                println!(
+                    "[axis_hold:{name}] rate  Region: {} | text='{}' -> {:?}",
+                    rate_region.grim_geometry(),
+                    rate_read.text,
+                    rate_read.value
+                );
+                for (ch, score) in &rate_read.glyphs {
+                    println!("  - '{ch}': IoU = {score:.3}");
+                }
             }
+            if let (Some(ref hb), Some(hb_read)) = (&hold.hold_below, mon_read) {
+                let hb_region = hb.region.offset(ox, oy + tracked_dy);
+                println!(
+                    "[axis_hold:{name}] hold_below Region: {} | text='{}' -> {:?} (<= {} for {} ms -> latch {:+.2})",
+                    hb_region.grim_geometry(),
+                    hb_read.text,
+                    hb_read.value,
+                    hb.threshold,
+                    hb.hold_ms,
+                    hb.latch_axis_value
+                );
+                for (ch, score) in &hb_read.glyphs {
+                    println!("  - '{ch}': IoU = {score:.3}");
+                }
+            }
+        } else {
+            println!("[axis_hold:{name}] capture failed");
         }
     }
 
@@ -502,6 +485,265 @@ fn resolve_origin(window_relative: bool) -> (i32, i32) {
     }
 }
 
+/// Captures all active regions for an `axis_hold` in a single `grim` call (when `search_y_margin > 0`,
+/// padded vertically by `±search_y_margin`) and reads `value`, optional `rate`, and optional `hold_below`.
+/// When `value` fails to parse at `*tracked_dy` and `search_y_margin > 0`, scans horizontal text bands
+/// in memory to re-lock `*tracked_dy` across vertical HUD drift (preferring a `dy` where both `value`
+/// and `rate` parse cleanly).
+#[allow(clippy::type_complexity)]
+fn read_hold_regions_tracked(
+    cfg: &AxisHoldConfig,
+    glyphs: &GlyphSet,
+    win_origin: (i32, i32),
+    tracked_dy: &mut i32,
+) -> Option<(
+    digits::NumericRead,
+    Option<digits::NumericRead>,
+    Option<digits::NumericRead>,
+)> {
+    let eff_val = cfg.value_region.offset(win_origin.0, win_origin.1);
+    let eff_rate = cfg.rate_region.map(|r| r.offset(win_origin.0, win_origin.1));
+    let eff_mon = cfg
+        .hold_below
+        .as_ref()
+        .map(|hb| hb.region.offset(win_origin.0, win_origin.1));
+
+    if cfg.search_y_margin == 0 {
+        let (val_img, rate_img, mon_img) = capture_hold_regions(eff_val, eff_rate, eff_mon)?;
+        let val_read =
+            glyphs.read_number_trimmed(&val_img, cfg.value_strip_prefix, cfg.value_strip_suffix);
+        let rate_read = rate_img.as_ref().map(|img| {
+            glyphs.read_number_trimmed(img, cfg.rate_strip_prefix, cfg.rate_strip_suffix)
+        });
+        let mon_read = match (&cfg.hold_below, &mon_img) {
+            (Some(hb), Some(img)) => {
+                Some(glyphs.read_number_trimmed(img, hb.strip_prefix, hb.strip_suffix))
+            }
+            _ => None,
+        };
+        return Some((val_read, rate_read, mon_read));
+    }
+
+    let mut bounds = eff_val;
+    if let Some(r) = eff_rate {
+        bounds = bounds.union(r);
+    }
+    if let Some(m) = eff_mon {
+        bounds = bounds.union(m);
+    }
+    let margin = cfg.search_y_margin as i32;
+    let pad_y0 = (bounds.y - margin).max(0);
+    let pad_y1 = bounds.y + bounds.h as i32 + margin;
+    let padded = Region {
+        x: bounds.x,
+        y: pad_y0,
+        w: bounds.w,
+        h: (pad_y1 - pad_y0).max(1) as u32,
+    };
+    let combined = capture_region(padded).ok()?;
+
+    let eval_at = |dy: i32| -> Option<(
+        digits::NumericRead,
+        Option<digits::NumericRead>,
+        Option<digits::NumericRead>,
+    )> {
+        let crop_shifted = |r: Region| -> Option<PpmImage> {
+            let rx = r.x - padded.x;
+            let ry = r.y + dy - padded.y;
+            if rx < 0 || ry < 0 {
+                return None;
+            }
+            combined.crop(rx as u32, ry as u32, r.w, r.h)
+        };
+        let val_img = crop_shifted(eff_val)?;
+        let val_read =
+            glyphs.read_number_trimmed(&val_img, cfg.value_strip_prefix, cfg.value_strip_suffix);
+        let rate_read = eff_rate.and_then(crop_shifted).map(|img| {
+            glyphs.read_number_trimmed(&img, cfg.rate_strip_prefix, cfg.rate_strip_suffix)
+        });
+        let mon_read = match (&cfg.hold_below, eff_mon.and_then(crop_shifted)) {
+            (Some(hb), Some(img)) => {
+                Some(glyphs.read_number_trimmed(&img, hb.strip_prefix, hb.strip_suffix))
+            }
+            _ => None,
+        };
+        Some((val_read, rate_read, mon_read))
+    };
+
+    // Fast path: try the current tracked vertical offset first.
+    let current = eval_at(*tracked_dy);
+    if let Some(ref res) = current {
+        let val_ok = res.0.value.is_some();
+        let rate_ok = eff_rate.is_none() || res.1.as_ref().is_some_and(|r| r.value.is_some());
+        if val_ok && rate_ok {
+            return current;
+        }
+    }
+
+    // Fallback: scan horizontal text bands inside the padded `eff_val` column slice.
+    let slice_x = (eff_val.x - padded.x).max(0) as u32;
+    let slice_w = eff_val.w.min(padded.w.saturating_sub(slice_x));
+    let Some(val_strip) = combined.crop(slice_x, 0, slice_w, padded.h) else {
+        return current;
+    };
+    let min_h = (eff_val.h / 3).clamp(8, 14);
+    let max_h = eff_val.h.saturating_add(4);
+    let bands = glyphs.find_line_bands(&val_strip, min_h, max_h, 3);
+    let nominal_center_y = eff_val.y + (eff_val.h as i32) / 2;
+
+    let mut best: Option<(
+        u8,
+        i32,
+        (
+            digits::NumericRead,
+            Option<digits::NumericRead>,
+            Option<digits::NumericRead>,
+        ),
+    )> = None;
+    if let Some(cur) = current {
+        if cur.0.value.is_some() {
+            best = Some((1, *tracked_dy, cur));
+        }
+    }
+
+    for band_cy in bands {
+        let cand_dy = ((padded.y + band_cy) - nominal_center_y).clamp(-margin, margin);
+        if cand_dy == *tracked_dy {
+            continue;
+        }
+        let Some(res) = eval_at(cand_dy) else {
+            continue;
+        };
+        if res.0.value.is_none() {
+            continue;
+        }
+        let rate_ok = eff_rate.is_some() && res.1.as_ref().is_some_and(|r| r.value.is_some());
+        let score = if rate_ok { 2 } else { 1 };
+        let replace = match &best {
+            None => true,
+            Some((best_score, best_dy, _)) => {
+                score > *best_score
+                    || (score == *best_score
+                        && (cand_dy - *tracked_dy).abs() < (*best_dy - *tracked_dy).abs())
+            }
+        };
+        if replace {
+            best = Some((score, cand_dy, res));
+        }
+    }
+
+    if let Some((_, best_dy, res)) = best {
+        *tracked_dy = best_dy;
+        return Some(res);
+    }
+
+    eval_at(*tracked_dy)
+}
+
+/// Computes the additive CPit axis offset needed to hold `target_axis_value` given `base_axis`.
+fn target_axis_offset(target_axis_value: f32, base_axis: f32) -> f32 {
+    (target_axis_value - base_axis).clamp(-2.0, 2.0)
+}
+
+/// Holds an optional crash-safety `failsafe_axis_value` (with deadman TTL) and/or watches for
+/// HUD recovery (`watch_recovery`). Returns `true` if `ctrl` successfully re-armed, or `false`
+/// on manual axis breakout (`disarm_axis_delta`), stop signal, or IPC error (caller must zero axis).
+#[allow(clippy::too_many_arguments)]
+fn run_failsafe_or_standby(
+    name: &str,
+    client: &CpitClient,
+    cfg: &AxisHoldConfig,
+    ctrl: &mut AxisHoldController,
+    glyphs: &GlyphSet,
+    worker_stop: &AtomicBool,
+    armed_base_axis: Option<f32>,
+    window_relative: bool,
+    live_cmd: LiveModeCmd,
+    use_monitor_source: bool,
+    period: Duration,
+    watch_recovery: bool,
+    tracked_dy: &mut i32,
+) -> bool {
+    let failsafe = cfg.failsafe_axis_value;
+    if failsafe.is_none() && !watch_recovery {
+        return false;
+    }
+
+    let tick_period = if failsafe.is_some() || cfg.disarm_axis_delta.is_some() {
+        period
+    } else {
+        Duration::from_millis(250)
+    };
+    let probe_interval = Duration::from_millis(250);
+    let mut last_probe = Instant::now();
+
+    while !worker_stop.load(Ordering::SeqCst) {
+        let loop_start = Instant::now();
+
+        if cfg.disarm_axis_delta.is_some() || failsafe.is_some() {
+            match client.get_axis(&cfg.axis) {
+                Ok(cur_base) => {
+                    if let (Some(delta_lim), Some(armed_base)) =
+                        (cfg.disarm_axis_delta, armed_base_axis)
+                    {
+                        if (cur_base - armed_base).abs() >= delta_lim {
+                            eprintln!(
+                                "[cpit-hud] axis_hold '{name}' disarmed from standby/failsafe by {} movement ({armed_base:+.3} -> {cur_base:+.3}, delta {:.3} >= {delta_lim:.3})",
+                                cfg.axis,
+                                (cur_base - armed_base).abs()
+                            );
+                            return false;
+                        }
+                    }
+                    if let Some(fs_val) = failsafe {
+                        let offset = target_axis_offset(fs_val, cur_base);
+                        if let Err(e) = client.axis_offset(&cfg.axis, offset, cfg.ttl_ms) {
+                            eprintln!(
+                                "[cpit-hud] axis_hold '{name}' IPC error during failsafe hold: {e}"
+                            );
+                            return false;
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[cpit-hud] axis_hold '{name}' disarmed from standby/failsafe: failed to query {}: {e}",
+                        cfg.axis
+                    );
+                    return false;
+                }
+            }
+        }
+
+        if watch_recovery && last_probe.elapsed() >= probe_interval {
+            last_probe = Instant::now();
+            let win_origin = resolve_origin(window_relative);
+            let probe = read_hold_regions_tracked(cfg, glyphs, win_origin, tracked_dy)
+                .and_then(|(val_read, _, _)| val_read.value);
+            if ctrl.try_arm(probe).is_ok() {
+                if let LiveModeCmd::MonitorTarget(t) = live_cmd {
+                    ctrl.switch_source_target(t);
+                } else if use_monitor_source {
+                    ctrl.clear_jump_baseline();
+                }
+                eprintln!(
+                    "[cpit-hud] axis_hold '{name}' re-armed at {:?} -> holding {} on {}",
+                    probe,
+                    ctrl.active_target(),
+                    cfg.axis
+                );
+                return true;
+            }
+        }
+
+        if let Some(rem) = tick_period.checked_sub(loop_start.elapsed()) {
+            thread::sleep(rem);
+        }
+    }
+
+    false
+}
+
 fn spawn_axis_hold_worker(
     name: String,
     socket_path: PathBuf,
@@ -534,6 +776,7 @@ fn spawn_axis_hold_worker(
             || cfg.arm_axis_max.is_some()
             || cfg.disarm_axis_delta.is_some()
             || cfg.hold_below.is_some()
+            || cfg.failsafe_axis_value.is_some()
         {
             match client.get_axis(&cfg.axis) {
                 Ok(base_val) => {
@@ -597,11 +840,12 @@ fn spawn_axis_hold_worker(
             LiveModeCmd::Latch | LiveModeCmd::None => {}
         }
 
-        // Initial arming check against value_region, retrying briefly if the HUD
-        // is momentarily unreadable (e.g. a HUD element crossing the digits).
-        let max_arm_attempts = cfg.max_bad_frames.max(1);
+        // Initial arming check against value_region, retrying briefly (up to 3 ticks) if the HUD
+        // is momentarily unreadable so crash-safety failsafe engages rapidly when configured.
+        let max_arm_attempts = cfg.max_bad_frames.clamp(1, 3);
         let mut win_origin = resolve_origin(window_relative);
         let mut last_origin_refresh = Instant::now();
+        let mut tracked_dy = 0i32;
         let mut armed_val = None;
         for attempt in 1..=max_arm_attempts {
             if worker_stop.load(Ordering::SeqCst) {
@@ -611,13 +855,8 @@ fn spawn_axis_hold_worker(
                 win_origin = resolve_origin(window_relative);
                 last_origin_refresh = Instant::now();
             }
-            let init_val = capture_region(cfg.value_region.offset(win_origin.0, win_origin.1))
-                .ok()
-                .and_then(|img| {
-                    glyphs
-                        .read_number_trimmed(&img, cfg.value_strip_prefix, cfg.value_strip_suffix)
-                        .value
-                });
+            let init_val = read_hold_regions_tracked(&cfg, &glyphs, win_origin, &mut tracked_dy)
+                .and_then(|(val_read, _, _)| val_read.value);
             match ctrl.try_arm(init_val) {
                 Ok(()) => {
                     armed_val = init_val;
@@ -632,6 +871,33 @@ fn spawn_axis_hold_worker(
                     thread::sleep(period);
                 }
                 Err(reason) => {
+                    if let Some(fs_val) = cfg.failsafe_axis_value {
+                        eprintln!(
+                            "[cpit-hud] axis_hold '{name}' initial arm failed (value={init_val:?}: {reason}); holding failsafe {fs_val:+.2} on {}",
+                            cfg.axis
+                        );
+                        let recovered = run_failsafe_or_standby(
+                            &name,
+                            &client,
+                            &cfg,
+                            &mut ctrl,
+                            &glyphs,
+                            &worker_stop,
+                            armed_base_axis,
+                            window_relative,
+                            initial_mode,
+                            use_monitor_source,
+                            period,
+                            cfg.rearm_on_occlusion,
+                            &mut tracked_dy,
+                        );
+                        if recovered {
+                            break;
+                        }
+                        let _ = client.axis_offset(&cfg.axis, 0.0, 0);
+                        eprintln!("[cpit-hud] axis_hold '{name}' disarmed (axis zeroed).");
+                        return;
+                    }
                     eprintln!(
                         "[cpit-hud] axis_hold '{name}' refused to arm (value={init_val:?}): {reason}"
                     );
@@ -728,22 +994,11 @@ fn spawn_axis_hold_worker(
                 last_origin_refresh = Instant::now();
             }
 
-            let eff_val_region = cfg.value_region.offset(win_origin.0, win_origin.1);
-            let eff_rate_region = cfg
-                .rate_region
-                .map(|r| r.offset(win_origin.0, win_origin.1));
-            let eff_mon_region = cfg
-                .hold_below
-                .as_ref()
-                .map(|hb| hb.region.offset(win_origin.0, win_origin.1));
-            let (val_img, rate_img, mon_img) =
-                match capture_hold_regions(eff_val_region, eff_rate_region, eff_mon_region) {
+            let (val_read, rate_read, mon_read) =
+                match read_hold_regions_tracked(&cfg, &glyphs, win_origin, &mut tracked_dy) {
                     Some((v, r, m)) => (Some(v), r, m),
                     None => (None, None, None),
                 };
-            let val_read = val_img.as_ref().map(|img| {
-                glyphs.read_number_trimmed(img, cfg.value_strip_prefix, cfg.value_strip_suffix)
-            });
             let value = val_read.as_ref().and_then(|r| r.value);
             if window_relative && value.is_none() {
                 // Immediately refresh window origin on any unreadable frame so an accidental
@@ -751,9 +1006,6 @@ fn spawn_axis_hold_worker(
                 win_origin = active_window_origin();
                 last_origin_refresh = Instant::now();
             }
-            let rate_read = rate_img.as_ref().map(|img| {
-                glyphs.read_number_trimmed(img, cfg.rate_strip_prefix, cfg.rate_strip_suffix)
-            });
             let direct_rate = rate_read.as_ref().and_then(|r| r.value);
 
             // Optional secondary `hold_below` monitor check (idle latch + conditional floor).
@@ -775,11 +1027,7 @@ fn spawn_axis_hold_worker(
             if let (Some(ref hb), Some(ref mut tracker)) =
                 (&cfg.hold_below, &mut hold_below_tracker)
             {
-                let hb_val = mon_img.as_ref().and_then(|img| {
-                    glyphs
-                        .read_number_trimmed(img, hb.strip_prefix, hb.strip_suffix)
-                        .value
-                });
+                let hb_val = mon_read.as_ref().and_then(|r| r.value);
                 hb_monitor_val = hb_val;
                 if climbing_off_deck {
                     tracker.below_since = None;
@@ -936,55 +1184,63 @@ fn spawn_axis_hold_worker(
                 }
                 StepOutcome::Occluded => {
                     last_commanded_offset = None;
-                    let _ = client.axis_offset(&cfg.axis, 0.0, 0);
-                    eprintln!(
-                        "[cpit-hud] axis_hold '{name}' paused (HUD occluded, axis zeroed); watching for recovery..."
-                    );
-                    let standby_period = Duration::from_millis(250);
-                    let mut recovered = false;
-                    while !worker_stop.load(Ordering::SeqCst) {
-                        thread::sleep(standby_period);
-                        if worker_stop.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        win_origin = resolve_origin(window_relative);
-                        last_origin_refresh = Instant::now();
-                        let probe =
-                            capture_region(cfg.value_region.offset(win_origin.0, win_origin.1))
-                                .ok()
-                                .and_then(|img| {
-                                    glyphs
-                                        .read_number_trimmed(
-                                            &img,
-                                            cfg.value_strip_prefix,
-                                            cfg.value_strip_suffix,
-                                        )
-                                        .value
-                                });
-                        if ctrl.try_arm(probe).is_ok() {
-                            if let LiveModeCmd::MonitorTarget(t) = live_cmd {
-                                ctrl.switch_source_target(t);
-                            } else if use_monitor_source {
-                                ctrl.clear_jump_baseline();
-                            }
-                            eprintln!(
-                                "[cpit-hud] axis_hold '{name}' re-armed at {:?} -> holding {} on {}",
-                                probe,
-                                ctrl.active_target(),
-                                cfg.axis
-                            );
-                            last_tick = Instant::now();
-                            recovered = true;
-                            break;
-                        }
+                    if let Some(fs_val) = cfg.failsafe_axis_value {
+                        eprintln!(
+                            "[cpit-hud] axis_hold '{name}' paused (HUD occluded, holding failsafe {fs_val:+.2} on {}); watching for recovery...",
+                            cfg.axis
+                        );
+                    } else {
+                        let _ = client.axis_offset(&cfg.axis, 0.0, 0);
+                        eprintln!(
+                            "[cpit-hud] axis_hold '{name}' paused (HUD occluded, axis zeroed); watching for recovery..."
+                        );
                     }
+                    let recovered = run_failsafe_or_standby(
+                        &name,
+                        &client,
+                        &cfg,
+                        &mut ctrl,
+                        &glyphs,
+                        &worker_stop,
+                        armed_base_axis,
+                        window_relative,
+                        live_cmd,
+                        use_monitor_source,
+                        period,
+                        true,
+                        &mut tracked_dy,
+                    );
                     if !recovered {
                         break;
                     }
+                    win_origin = resolve_origin(window_relative);
+                    last_origin_refresh = Instant::now();
+                    last_tick = Instant::now();
                     continue;
                 }
                 StepOutcome::Disarmed(reason) => {
                     eprintln!("[cpit-hud] axis_hold '{name}' safety disarm: {reason}");
+                    if let Some(fs_val) = cfg.failsafe_axis_value {
+                        eprintln!(
+                            "[cpit-hud] axis_hold '{name}' holding failsafe {fs_val:+.2} on {} until manual breakout or stop",
+                            cfg.axis
+                        );
+                        let _ = run_failsafe_or_standby(
+                            &name,
+                            &client,
+                            &cfg,
+                            &mut ctrl,
+                            &glyphs,
+                            &worker_stop,
+                            armed_base_axis,
+                            window_relative,
+                            live_cmd,
+                            use_monitor_source,
+                            period,
+                            false,
+                            &mut tracked_dy,
+                        );
+                    }
                     break;
                 }
             }

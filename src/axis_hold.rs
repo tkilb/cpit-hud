@@ -373,6 +373,8 @@ mod tests {
             max_value_jump: 25.0,
             max_bad_frames: 3,
             rearm_on_occlusion: false,
+            failsafe_axis_value: None,
+            search_y_margin: 0,
         }
     }
 
