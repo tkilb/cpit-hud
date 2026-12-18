@@ -174,27 +174,86 @@ impl BinaryMask {
         }
     }
 
-    /// Computes IoU between `template` and the sub-window of `self` starting at row `y_offset`.
-    pub fn iou_at_y(&self, template: &Self, y_offset: u32) -> f32 {
-        if self.width != template.width
+    /// Expands every active pixel by `±radius` in X and Y (box dilation).
+    pub fn dilate(&self, radius: u32) -> Self {
+        if radius == 0 || self.active_pixels == 0 {
+            return self.clone();
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let r = radius as usize;
+        // Separable 1D horizontal then 1D vertical dilation: O(w * h * r).
+        let mut horiz = vec![false; w * h];
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                if self.bits[row + x] {
+                    let x0 = x.saturating_sub(r);
+                    let x1 = (x + r).min(w - 1);
+                    for nx in x0..=x1 {
+                        horiz[row + nx] = true;
+                    }
+                }
+            }
+        }
+        let mut out = vec![false; w * h];
+        let mut active_pixels = 0usize;
+        for y in 0..h {
+            let y0 = y.saturating_sub(r);
+            let y1 = (y + r).min(h - 1);
+            let out_row = y * w;
+            for x in 0..w {
+                let mut hit = false;
+                for ny in y0..=y1 {
+                    if horiz[ny * w + x] {
+                        hit = true;
+                        break;
+                    }
+                }
+                if hit {
+                    out[out_row + x] = true;
+                    active_pixels += 1;
+                }
+            }
+        }
+        Self {
+            width: self.width,
+            height: self.height,
+            bits: out,
+            active_pixels,
+        }
+    }
+
+    /// Computes IoU between `template` and the sub-window of `self` starting at `(x_offset, y_offset)`.
+    pub fn iou_at(&self, template: &Self, x_offset: u32, y_offset: u32) -> f32 {
+        if x_offset
+            .checked_add(template.width)
+            .is_none_or(|end| end > self.width)
             || y_offset
                 .checked_add(template.height)
                 .is_none_or(|end| end > self.height)
         {
             return 0.0;
         }
-        let w = self.width as usize;
-        let start = (y_offset as usize) * w;
-        let len = (template.height as usize) * w;
-        let window = &self.bits[start..start + len];
+        let sw = self.width as usize;
+        let tw = template.width as usize;
+        let th = template.height as usize;
+        let xo = x_offset as usize;
+        let yo = y_offset as usize;
         let mut intersection = 0usize;
         let mut union = 0usize;
-        for (&a, &b) in window.iter().zip(template.bits.iter()) {
-            if a && b {
-                intersection += 1;
-                union += 1;
-            } else if a || b {
-                union += 1;
+        for row in 0..th {
+            let s_start = (yo + row) * sw + xo;
+            let t_start = row * tw;
+            let s_slice = &self.bits[s_start..s_start + tw];
+            let t_slice = &template.bits[t_start..t_start + tw];
+            for (&a, &b) in s_slice.iter().zip(t_slice.iter()) {
+                if a && b {
+                    intersection += 1;
+                    union += 1;
+                } else if a || b {
+                    union += 1;
+                }
             }
         }
         if union == 0 {
@@ -204,17 +263,79 @@ impl BinaryMask {
         }
     }
 
-    /// Returns the best IoU of `template` across all valid vertical offsets in `self`.
-    pub fn best_iou_vertical(&self, template: &Self) -> f32 {
-        if self.width != template.width || self.height < template.height {
+    /// Returns the best IoU of `template` across all valid `(x, y)` offsets in `self`.
+    ///
+    /// Uses exact stride-1 search when only 1 axis varies, and a fast 2-pass coarse-to-fine
+    /// search when both X and Y vary.
+    pub fn best_iou_2d(&self, template: &Self) -> f32 {
+        if self.active_pixels == 0 || self.width < template.width || self.height < template.height {
             return 0.0;
         }
+        let max_x = self.width - template.width;
         let max_y = self.height - template.height;
-        let mut best = 0.0f32;
-        for y in 0..=max_y {
-            let score = self.iou_at_y(template, y);
-            if score > best {
-                best = score;
+        if max_x == 0 && max_y == 0 {
+            return self.iou_at(template, 0, 0);
+        }
+        if max_x == 0 {
+            let mut best = 0.0f32;
+            for y in 0..=max_y {
+                let s = self.iou_at(template, 0, y);
+                if s > best {
+                    best = s;
+                }
+            }
+            return best;
+        }
+        if max_y == 0 {
+            let mut best = 0.0f32;
+            for x in 0..=max_x {
+                let s = self.iou_at(template, x, 0);
+                if s > best {
+                    best = s;
+                }
+            }
+            return best;
+        }
+
+        // Coarse pass (stride 3) keeping top 4 peaks, followed by stride-1 local refinement.
+        const STEP: u32 = 3;
+        let mut peaks: [(f32, u32, u32); 4] = [(-1.0, 0, 0); 4];
+        let mut y = 0u32;
+        loop {
+            let mut x = 0u32;
+            loop {
+                let s = self.iou_at(template, x, y);
+                if s > peaks[3].0 {
+                    peaks[3] = (s, x, y);
+                    peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
+                }
+                if x == max_x {
+                    break;
+                }
+                x = (x + STEP).min(max_x);
+            }
+            if y == max_y {
+                break;
+            }
+            y = (y + STEP).min(max_y);
+        }
+
+        let mut best = peaks[0].0.max(0.0);
+        for &(score, px, py) in &peaks {
+            if score < 0.0 {
+                continue;
+            }
+            let x0 = px.saturating_sub(STEP);
+            let x1 = (px + STEP).min(max_x);
+            let y0 = py.saturating_sub(STEP);
+            let y1 = (py + STEP).min(max_y);
+            for fy in y0..=y1 {
+                for fx in x0..=x1 {
+                    let s = self.iou_at(template, fx, fy);
+                    if s > best {
+                        best = s;
+                    }
+                }
             }
         }
         best
@@ -233,6 +354,7 @@ impl BinaryMask {
 pub struct TemplateMatcher {
     mask_cfg: ColorMaskConfig,
     min_score: f32,
+    dilate: u32,
     templates: BTreeMap<String, BinaryMask>,
 }
 
@@ -251,22 +373,24 @@ impl TemplateMatcher {
         Self {
             mask_cfg,
             min_score,
+            dilate: 0,
             templates,
         }
     }
 
-    pub fn load(
+    pub fn load_with_dilate(
         mask_cfg: ColorMaskConfig,
         min_score: f32,
+        dilate: u32,
         state_paths: &BTreeMap<String, std::path::PathBuf>,
     ) -> Result<Self, String> {
         let mut templates = BTreeMap::new();
         for (name, path) in state_paths {
             let img = PpmImage::load(path)?;
-            let mask = BinaryMask::from_ppm(&img, &mask_cfg);
+            let mask = BinaryMask::from_ppm(&img, &mask_cfg).dilate(dilate);
             if mask.active_pixels == 0 {
                 return Err(format!(
-                    "template '{name}' ({}) has 0 green foreground pixels with current mask thresholds",
+                    "template '{name}' ({}) has 0 foreground pixels with current mask thresholds",
                     path.display()
                 ));
             }
@@ -275,20 +399,21 @@ impl TemplateMatcher {
         Ok(Self {
             mask_cfg,
             min_score,
+            dilate,
             templates,
         })
     }
 
     /// Scores `img` against every template and returns the best match above `min_score` plus all scores.
     ///
-    /// When `img` is taller than a template (e.g. captured with `search_y_margin`), slides the
-    /// template vertically and takes the best IoU across all valid Y offsets.
+    /// When `img` is larger than a template (captured with `search_x_margin` / `search_y_margin`),
+    /// slides the template in 2D and takes the best IoU across valid offsets.
     pub fn classify(&self, img: &PpmImage) -> Classification {
-        let live = BinaryMask::from_ppm(img, &self.mask_cfg);
+        let live = BinaryMask::from_ppm(img, &self.mask_cfg).dilate(self.dilate);
         let mut scores: Vec<(String, f32)> = self
             .templates
             .iter()
-            .map(|(name, tpl)| (name.clone(), live.best_iou_vertical(tpl)))
+            .map(|(name, tpl)| (name.clone(), live.best_iou_2d(tpl)))
             .collect();
         scores.sort_by(|a, b| b.1.total_cmp(&a.1));
 
@@ -583,5 +708,51 @@ mod tests {
         let matcher = TemplateMatcher::from_templates(cfg, 0.50, templates);
         let res = matcher.classify(&strip_img);
         assert_eq!(res.best, Some(("gear_down".to_string(), 1.0)));
+    }
+
+    #[test]
+    fn best_iou_2d_and_dilate_match_shifted_wireframe_in_2d_window() {
+        let cfg = ColorMaskConfig {
+            mode: ColorMaskMode::WarmOrGreen,
+            min_green: 150,
+            green_dominance: 40,
+        };
+        // 5x5 wireframe cross template
+        let mut tpl_rgb = vec![100u8; 5 * 5 * 3];
+        for i in 0..5 {
+            for &(x, y) in &[(2, i), (i, 2)] {
+                let p = (y * 5 + x) * 3;
+                tpl_rgb[p..p + 3].copy_from_slice(&[80, 230, 80]);
+            }
+        }
+        let tpl_mask = BinaryMask::from_ppm(
+            &PpmImage {
+                width: 5,
+                height: 5,
+                rgb: tpl_rgb,
+            },
+            &cfg,
+        )
+        .dilate(1);
+
+        // 15x15 window with the same cross shifted by (dx=6, dy=7) and colored orange
+        let mut win_rgb = vec![100u8; 15 * 15 * 3];
+        for i in 0..5 {
+            for &(x, y) in &[(6 + 2, 7 + i), (6 + i, 7 + 2)] {
+                let p = (y * 15 + x) * 3;
+                win_rgb[p..p + 3].copy_from_slice(&[255, 160, 30]);
+            }
+        }
+        let win_mask = BinaryMask::from_ppm(
+            &PpmImage {
+                width: 15,
+                height: 15,
+                rgb: win_rgb,
+            },
+            &cfg,
+        )
+        .dilate(1);
+
+        assert!((win_mask.best_iou_2d(&tpl_mask) - 1.0).abs() < 1e-6);
     }
 }

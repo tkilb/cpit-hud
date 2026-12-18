@@ -540,10 +540,18 @@ pub struct StateSyncGroupConfig {
     /// (e.g. a single HUD indicator that appears when active and disappears when inactive).
     #[serde(default)]
     pub absent_state: Option<String>,
+    /// Optional horizontal search margin in pixels (`0..=400`, default `0`) for matching
+    /// HUD-projected icons that shift horizontally with camera sway/head-bob.
+    #[serde(default)]
+    pub search_x_margin: u32,
     /// Optional vertical search margin in pixels (`0..=400`, default `0`) for matching
     /// HUD-projected icons that shift vertically with pitch/FOV/head-bob.
     #[serde(default)]
     pub search_y_margin: u32,
+    /// Optional morphological dilation radius in pixels (`0..=3`, default `0`) applied to
+    /// templates and live masks before IoU scoring (stabilizes thin 1-2px wireframe icons).
+    #[serde(default)]
+    pub dilate: u32,
     /// Map of `<cpit_signal_name> -> SignalRule`.
     #[serde(default)]
     pub signals: BTreeMap<String, SignalRule>,
@@ -673,10 +681,22 @@ impl HudConfig {
                     "state_syncs.{group_name}: `cycle_key` must not be empty"
                 ));
             }
+            if group.search_x_margin > 400 {
+                return Err(format!(
+                    "state_syncs.{group_name}: search_x_margin ({}) must be <= 400",
+                    group.search_x_margin
+                ));
+            }
             if group.search_y_margin > 400 {
                 return Err(format!(
                     "state_syncs.{group_name}: search_y_margin ({}) must be <= 400",
                     group.search_y_margin
+                ));
+            }
+            if group.dilate > 3 {
+                return Err(format!(
+                    "state_syncs.{group_name}: dilate ({}) must be <= 3",
+                    group.dilate
                 ));
             }
             if let Some(ref absent) = group.absent_state {
@@ -903,7 +923,9 @@ impl HudConfig {
                         max_cycles: self.max_cycles,
                         states: self.states.clone(),
                         absent_state: self.absent_state.clone(),
+                        search_x_margin: 0,
                         search_y_margin: 0,
+                        dilate: 0,
                         signals: self.signals.clone(),
                     },
                 ));
