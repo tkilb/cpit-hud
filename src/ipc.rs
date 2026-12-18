@@ -40,6 +40,15 @@ pub enum IpcRequest {
     GetAxis {
         target: String,
     },
+    LedSet {
+        target: String,
+        value: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ttl_ms: Option<u32>,
+    },
+    LedClear {
+        target: String,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -212,6 +221,30 @@ impl CpitClient {
             Ok(IpcResponse::AxisValue { value }) => Ok(value),
             Ok(IpcResponse::Error { message }) => Err(message),
             Ok(other) => Err(format!("unexpected get_axis response: {other:?}")),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn led_set(&self, target: &str, value: u32, ttl_ms: Option<u32>) -> Result<(), String> {
+        match self.send(&IpcRequest::LedSet {
+            target: target.to_string(),
+            value,
+            ttl_ms,
+        }) {
+            Ok(IpcResponse::Ok { .. }) => Ok(()),
+            Ok(IpcResponse::Error { message }) => Err(message),
+            Ok(other) => Err(format!("unexpected led_set response: {other:?}")),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn led_clear(&self, target: &str) -> Result<(), String> {
+        match self.send(&IpcRequest::LedClear {
+            target: target.to_string(),
+        }) {
+            Ok(IpcResponse::Ok { .. }) => Ok(()),
+            Ok(IpcResponse::Error { message }) => Err(message),
+            Ok(other) => Err(format!("unexpected led_clear response: {other:?}")),
             Err(e) => Err(e.to_string()),
         }
     }

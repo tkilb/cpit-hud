@@ -27,8 +27,8 @@ use crate::ipc::{
     EXPECTED_PROTOCOL_VERSION,
 };
 use crate::telemetry::{
-    fetch_one_frame, lookup_f32, lookup_ratio, lookup_scalar_string, TelemetryRead,
-    TelemetryScalar, TelemetryStore, TelemetrySubscriber,
+    eval_telemetry_led, fetch_one_frame, lookup_f32, lookup_ratio, lookup_scalar_string,
+    TelemetryRead, TelemetryScalar, TelemetryStore, TelemetrySubscriber,
 };
 use crate::vision::{active_window_origin, capture_region, BinaryMask, PpmImage, TemplateMatcher};
 
@@ -368,6 +368,21 @@ fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
                 fill,
                 ret.min_fill_ratio,
                 if ready { "READY" } else { "NOT READY" }
+            );
+        }
+    }
+
+    if let Some(ref frame) = telem_frame {
+        let af = cfg
+            .telemetry
+            .as_ref()
+            .and_then(|t| t.active_field.as_deref());
+        for led in &cfg.telemetry_leds {
+            let val = eval_telemetry_led(led, frame, af);
+            let raw = lookup_scalar_string(frame, &led.field);
+            println!(
+                "[telemetry_led:{}] {}={raw:?} (equals {:?}) -> brightness={val}",
+                led.target, led.field, led.equals
             );
         }
     }
@@ -1527,10 +1542,14 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
         .connect_watch()
         .map_err(|e| format!("failed to subscribe to cpit watch: {e}"))?;
 
-    let telemetry_sub = cfg
-        .telemetry
-        .clone()
-        .map(|tcfg| TelemetrySubscriber::spawn(tcfg, verbose));
+    let telemetry_sub = cfg.telemetry.clone().map(|tcfg| {
+        TelemetrySubscriber::spawn(
+            tcfg,
+            cfg.telemetry_leds.clone(),
+            socket_path.to_path_buf(),
+            verbose,
+        )
+    });
     let telemetry_store = telemetry_sub.as_ref().map(TelemetrySubscriber::store);
 
     let mut state_sync_actors: Vec<StateSyncActorHandle> = Vec::new();
@@ -1590,6 +1609,9 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
         // If configured for a specific profile, ignore signals and disarm active holds when another profile is active.
         if let Some(ref want_profile) = cfg.profile {
             if snap.profile != *want_profile {
+                if let Some(ref sub) = telemetry_sub {
+                    sub.set_profile_active(false);
+                }
                 for actor in &state_sync_actors {
                     actor.send(StateSyncMsg::ProfileMismatch);
                 }
@@ -1597,6 +1619,8 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
                     h.stop_and_zero(&client);
                 }
                 continue;
+            } else if let Some(ref sub) = telemetry_sub {
+                sub.set_profile_active(true);
             }
         }
 

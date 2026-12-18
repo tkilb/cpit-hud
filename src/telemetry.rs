@@ -7,6 +7,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
@@ -14,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::config::TelemetryConfig;
+use crate::config::{TelemetryConfig, TelemetryLedConfig};
+use crate::ipc::CpitClient;
 
 /// Result of querying the live SSE telemetry cache for an `axis_hold` tick.
 #[derive(Clone, Debug, PartialEq)]
@@ -144,11 +146,17 @@ impl TelemetryStore {
 pub struct TelemetrySubscriber {
     store: TelemetryStore,
     stop: Arc<AtomicBool>,
+    profile_active: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl TelemetrySubscriber {
-    pub fn spawn(cfg: TelemetryConfig, verbose: bool) -> Self {
+    pub fn spawn(
+        cfg: TelemetryConfig,
+        led_rules: Vec<TelemetryLedConfig>,
+        socket_path: PathBuf,
+        verbose: bool,
+    ) -> Self {
         let latest = Arc::new(RwLock::new(None));
         let store = TelemetryStore {
             latest: Arc::clone(&latest),
@@ -157,23 +165,38 @@ impl TelemetrySubscriber {
         };
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
+        let profile_active = Arc::new(AtomicBool::new(true));
+        let worker_active = Arc::clone(&profile_active);
 
         let handle = thread::Builder::new()
             .name("cpit-hud-telem".to_string())
             .spawn(move || {
-                run_sse_loop(&cfg, &latest, &worker_stop, verbose);
+                run_sse_loop(
+                    &cfg,
+                    &latest,
+                    &led_rules,
+                    &socket_path,
+                    &worker_stop,
+                    &worker_active,
+                    verbose,
+                );
             })
             .ok();
 
         Self {
             store,
             stop,
+            profile_active,
             handle,
         }
     }
 
     pub fn store(&self) -> TelemetryStore {
         self.store.clone()
+    }
+
+    pub fn set_profile_active(&self, active: bool) {
+        self.profile_active.store(active, Ordering::Relaxed);
     }
 
     pub fn shutdown(mut self) {
@@ -238,13 +261,36 @@ pub fn fetch_one_frame(cfg: &TelemetryConfig, timeout: Duration) -> Result<Value
     Err("timed out waiting for SSE JSON frame".into())
 }
 
+/// Evaluates a single `TelemetryLedConfig` against a JSON frame.
+pub fn eval_telemetry_led(
+    rule: &TelemetryLedConfig,
+    frame: &Value,
+    active_field: Option<&str>,
+) -> u32 {
+    if let Some(af) = active_field {
+        if lookup_bool(frame, af) == Some(false) {
+            return rule.off;
+        }
+    }
+    if lookup_scalar_string(frame, &rule.field).as_deref() == Some(rule.equals.as_str()) {
+        rule.on
+    } else {
+        rule.off
+    }
+}
+
 fn run_sse_loop(
     cfg: &TelemetryConfig,
     latest: &Arc<RwLock<Option<CachedFrame>>>,
+    led_rules: &[TelemetryLedConfig],
+    socket_path: &PathBuf,
     stop: &AtomicBool,
+    profile_active: &AtomicBool,
     verbose: bool,
 ) {
     let want_event = cfg.event.as_deref().unwrap_or("message");
+    let client = CpitClient::new(socket_path);
+    let mut last_led_vals: Vec<Option<u32>> = vec![None; led_rules.len()];
     let mut logged_disconnected = false;
 
     while !stop.load(Ordering::Relaxed) {
@@ -266,6 +312,34 @@ fn run_sse_loop(
                                 if !data_buf.is_empty() && cur_event == want_event {
                                     if let Ok(val) = serde_json::from_str::<Value>(&data_buf) {
                                         if val.is_object() {
+                                            if !led_rules.is_empty() {
+                                                if profile_active.load(Ordering::Relaxed) {
+                                                    for (i, rule) in led_rules.iter().enumerate() {
+                                                        let desired = eval_telemetry_led(
+                                                            rule,
+                                                            &val,
+                                                            cfg.active_field.as_deref(),
+                                                        );
+                                                        if last_led_vals[i] != Some(desired)
+                                                            && client
+                                                                .led_set(
+                                                                    &rule.target,
+                                                                    desired,
+                                                                    None,
+                                                                )
+                                                                .is_ok()
+                                                        {
+                                                            last_led_vals[i] = Some(desired);
+                                                        }
+                                                    }
+                                                } else {
+                                                    for (i, rule) in led_rules.iter().enumerate() {
+                                                        if last_led_vals[i].take().is_some() {
+                                                            let _ = client.led_clear(&rule.target);
+                                                        }
+                                                    }
+                                                }
+                                            }
                                             if let Ok(mut guard) = latest.write() {
                                                 *guard = Some(CachedFrame {
                                                     json: val,
@@ -320,6 +394,12 @@ fn run_sse_loop(
                 break;
             }
             thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    for (i, rule) in led_rules.iter().enumerate() {
+        if last_led_vals[i].is_some() {
+            let _ = client.led_clear(&rule.target);
         }
     }
 }
@@ -589,6 +669,41 @@ mod tests {
         assert_eq!(
             menu_store.read_fields("world.y", Some("att.vs"), Some("agl")),
             TelemetryRead::Inactive
+        );
+    }
+
+    #[test]
+    fn eval_telemetry_led_matches_value_and_respects_active_field() {
+        let rule = TelemetryLedConfig {
+            target: "orion2.a-a".into(),
+            field: "combatMode".into(),
+            equals: "aa".into(),
+            on: 1,
+            off: 0,
+        };
+        assert_eq!(
+            eval_telemetry_led(
+                &rule,
+                &serde_json::json!({ "combatMode": "aa" }),
+                Some("missionRunning")
+            ),
+            1
+        );
+        assert_eq!(
+            eval_telemetry_led(
+                &rule,
+                &serde_json::json!({ "combatMode": "ag" }),
+                Some("missionRunning")
+            ),
+            0
+        );
+        assert_eq!(
+            eval_telemetry_led(
+                &rule,
+                &serde_json::json!({ "combatMode": "aa", "missionRunning": false }),
+                Some("missionRunning")
+            ),
+            0
         );
     }
 }

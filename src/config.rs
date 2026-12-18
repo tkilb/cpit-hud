@@ -231,6 +231,27 @@ const fn default_telemetry_stale_ms() -> u64 {
     1_000
 }
 
+const fn default_led_on() -> u32 {
+    1
+}
+
+/// Generic telemetry-driven CPit `sysfs` LED rule (`telemetry_leds:` list).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelemetryLedConfig {
+    /// CPit LED target (`<device_id>.<led_name>`, e.g. `orion2.a-a`).
+    pub target: String,
+    /// Telemetry JSON dot-path field (e.g. `combatMode`, `gear`, `radar`).
+    pub field: String,
+    /// Expected stringified JSON value that turns the LED on (e.g. `"aa"`, `"ag"`, `"true"`).
+    pub equals: String,
+    /// Brightness when matched (default `1`).
+    #[serde(default = "default_led_on")]
+    pub on: u32,
+    /// Brightness when not matched or inactive (default `0`).
+    #[serde(default)]
+    pub off: u32,
+}
+
 /// Optional generic local HTTP SSE JSON telemetry source (e.g. `http://127.0.0.1:5005/stream`).
 ///
 /// When connected and fresh, `axis_holds` with `value_field` read exact floating-point
@@ -693,6 +714,9 @@ pub struct HudConfig {
     /// Optional local HTTP SSE JSON telemetry source (eliminates screen capture when connected).
     #[serde(default)]
     pub telemetry: Option<TelemetryConfig>,
+    /// Optional list of telemetry-driven CPit `sysfs` LED rules (driven on SSE value change).
+    #[serde(default)]
+    pub telemetry_leds: Vec<TelemetryLedConfig>,
     /// Optional map of `<controller_name> -> AxisHoldConfig` for closed-loop HUD numeric controllers.
     #[serde(default)]
     pub axis_holds: BTreeMap<String, AxisHoldConfig>,
@@ -853,6 +877,23 @@ impl HudConfig {
                     "telemetry.stale_ms ({}) must be in 100..=30000",
                     telem.stale_ms
                 ));
+            }
+        }
+
+        if !cfg.telemetry_leds.is_empty() && cfg.telemetry.is_none() {
+            return Err(
+                "config has `telemetry_leds` but no `telemetry` source is configured".into(),
+            );
+        }
+        for (idx, led) in cfg.telemetry_leds.iter().enumerate() {
+            if !led.target.contains('.') || led.target.trim().is_empty() {
+                return Err(format!(
+                    "telemetry_leds[{idx}]: target '{}' must be '<device_id>.<led_name>'",
+                    led.target
+                ));
+            }
+            if led.field.trim().is_empty() {
+                return Err(format!("telemetry_leds[{idx}]: `field` must not be empty"));
             }
         }
 
