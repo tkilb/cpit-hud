@@ -49,6 +49,24 @@ make install
    cpit-hud run --config ~/.config/cpit-hud/nuclear-option.yaml
    ```
 
+## Multiple Discrete HUD Switches (`state_syncs:`)
+
+Alongside the top-level discrete state-sync fields, you can define any number of independent named groups under `state_syncs:` (for example, syncing a 2-position physical landing gear switch against a single in-game toggle key):
+
+```yaml
+state_syncs:
+  landing_gear:
+    region: { x: 200, y: 300, w: 80, h: 28 }
+    cycle_key: key:KEY_G
+    max_cycles: 1
+    states:
+      gear_down: templates/gear_down.ppm
+    absent_state: gear_up   # optional: assumed when no template matches
+    signals:
+      gear_down: { want_state: gear_down, deploy_on_hold: false }
+      gear_up:   { want_state: gear_up,   deploy_on_hold: false }
+```
+
 ## Closed-Loop HUD Axis Hold (`axis_holds:`)
 
 `cpit-hud` also includes a generic closed-loop HUD numeric controller (e.g. a sea-skimmer altitude hold) that reads any numeric HUD region (`value_region`, plus an optional `rate_region` for direct 0.1 m/s VSI feedback) and drives an additive, deadman-TTL `AxisOffset` in CPit while your physical stick remains live for temporary override.

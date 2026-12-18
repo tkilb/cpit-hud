@@ -492,6 +492,43 @@ pub struct SignalRule {
     pub return_to: Option<ReturnToConfig>,
 }
 
+/// Configuration for a single named discrete HUD state-sync group (`state_syncs.<name>`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StateSyncGroupConfig {
+    /// Screen region to capture with `grim`.
+    pub region: Region,
+    /// Optional color mask override (defaults to top-level `mask`).
+    #[serde(default)]
+    pub mask: Option<ColorMaskConfig>,
+    /// Minimum IoU similarity score (`0.0..=1.0`) required to recognize a discrete state.
+    #[serde(default = "default_min_score")]
+    pub min_score: f32,
+    /// CPit target string to cycle/toggle the HUD mode (e.g. `key:KEY_G`).
+    pub cycle_key: String,
+    /// Optional CPit target string to deploy/activate (e.g. `key:KEY_X`).
+    #[serde(default)]
+    pub deploy_key: Option<String>,
+    /// Pulse duration in ms for `cycle_key`.
+    #[serde(default = "default_tap_ms")]
+    pub tap_ms: u32,
+    /// Wait time in ms after tapping `cycle_key` before re-checking the HUD.
+    #[serde(default = "default_switch_wait_ms")]
+    pub switch_wait_ms: u64,
+    /// Maximum number of `cycle_key` taps per trigger to avoid infinite loops.
+    #[serde(default = "default_max_cycles")]
+    pub max_cycles: u32,
+    /// Map of `<state_name> -> <path to .ppm template>` (relative paths resolve from config file dir).
+    #[serde(default)]
+    pub states: BTreeMap<String, PathBuf>,
+    /// Optional state name assumed when no template in `states` matches above `min_score`
+    /// (e.g. a single HUD indicator that appears when active and disappears when inactive).
+    #[serde(default)]
+    pub absent_state: Option<String>,
+    /// Map of `<cpit_signal_name> -> SignalRule`.
+    #[serde(default)]
+    pub signals: BTreeMap<String, SignalRule>,
+}
+
 /// Top-level `cpit-hud` YAML configuration.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HudConfig {
@@ -530,9 +567,16 @@ pub struct HudConfig {
     /// Map of `<state_name> -> <path to .ppm template>` (relative paths resolve from config file dir).
     #[serde(default)]
     pub states: BTreeMap<String, PathBuf>,
+    /// Optional state name assumed when no top-level template matches above `min_score`.
+    #[serde(default)]
+    pub absent_state: Option<String>,
     /// Map of `<cpit_signal_name> -> SignalRule`.
     #[serde(default)]
     pub signals: BTreeMap<String, SignalRule>,
+    /// Optional map of `<group_name> -> StateSyncGroupConfig` for multiple independent
+    /// discrete HUD state-sync controls (e.g. countermeasures + landing gear).
+    #[serde(default)]
+    pub state_syncs: BTreeMap<String, StateSyncGroupConfig>,
     /// Optional map of `<controller_name> -> AxisHoldConfig` for closed-loop HUD numeric controllers.
     #[serde(default)]
     pub axis_holds: BTreeMap<String, AxisHoldConfig>,
@@ -551,9 +595,27 @@ impl HudConfig {
                 *tpl_path = base_dir.join(&*tpl_path);
             }
         }
+        for group in cfg.state_syncs.values_mut() {
+            for tpl_path in group.states.values_mut() {
+                if tpl_path.is_relative() {
+                    *tpl_path = base_dir.join(&*tpl_path);
+                }
+            }
+        }
         for hold in cfg.axis_holds.values_mut() {
             if hold.glyphs_dir.is_relative() {
                 hold.glyphs_dir = base_dir.join(&hold.glyphs_dir);
+            }
+        }
+
+        if let Some(ref absent) = cfg.absent_state {
+            if absent.trim().is_empty() {
+                return Err("absent_state must not be empty".into());
+            }
+            if cfg.states.contains_key(absent) {
+                return Err(format!(
+                    "absent_state '{absent}' cannot also be listed in `states`"
+                ));
             }
         }
 
@@ -566,47 +628,57 @@ impl HudConfig {
             }
         }
 
+        let mut seen_signals: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         for (sig_name, rule) in &cfg.signals {
-            if !cfg.states.contains_key(&rule.want_state) {
+            seen_signals.insert(sig_name.clone());
+            validate_signal_rule(
+                "top-level",
+                sig_name,
+                rule,
+                &cfg.states,
+                cfg.absent_state.as_deref(),
+                cfg.deploy_key.as_deref(),
+            )?;
+        }
+
+        for (group_name, group) in &cfg.state_syncs {
+            if group.states.is_empty() {
                 return Err(format!(
-                    "signal '{sig_name}' references unknown state '{}'",
-                    rule.want_state
+                    "state_syncs.{group_name}: must define at least one template in `states`"
                 ));
             }
-            if rule.deploy_on_hold && cfg.deploy_key.is_none() {
+            if group.cycle_key.trim().is_empty() {
                 return Err(format!(
-                    "signal '{sig_name}' has deploy_on_hold=true but no deploy_key is configured"
+                    "state_syncs.{group_name}: `cycle_key` must not be empty"
                 ));
             }
-            if let Some(ref ret) = rule.return_to {
-                if !cfg.states.contains_key(&ret.state) {
+            if let Some(ref absent) = group.absent_state {
+                if absent.trim().is_empty() {
                     return Err(format!(
-                        "signal '{sig_name}' return_to references unknown state '{}'",
-                        ret.state
+                        "state_syncs.{group_name}: `absent_state` must not be empty"
                     ));
                 }
-                if !(ret.min_fill_ratio > 0.0 && ret.min_fill_ratio <= 1.0) {
+                if group.states.contains_key(absent) {
                     return Err(format!(
-                        "signal '{sig_name}' return_to.min_fill_ratio ({}) must be in (0.0, 1.0]",
-                        ret.min_fill_ratio
+                        "state_syncs.{group_name}: absent_state '{absent}' cannot also be listed in `states`"
                     ));
                 }
-                if ret.poll_ms < 50 || ret.poll_ms > 5_000 {
+            }
+            for (sig_name, rule) in &group.signals {
+                if !seen_signals.insert(sig_name.clone()) {
                     return Err(format!(
-                        "signal '{sig_name}' return_to.poll_ms ({}) must be in 50..=5000",
-                        ret.poll_ms
+                        "state_syncs.{group_name}: duplicate signal '{sig_name}' already claimed by another state_sync group"
                     ));
                 }
-                if ret.confirm_checks == 0 {
-                    return Err(format!(
-                        "signal '{sig_name}' return_to.confirm_checks must be >= 1"
-                    ));
-                }
-                if ret.max_wait_ms == 0 {
-                    return Err(format!(
-                        "signal '{sig_name}' return_to.max_wait_ms must be >= 1"
-                    ));
-                }
+                validate_signal_rule(
+                    &format!("state_syncs.{group_name}"),
+                    sig_name,
+                    rule,
+                    &group.states,
+                    group.absent_state.as_deref(),
+                    group.deploy_key.as_deref(),
+                )?;
             }
         }
 
@@ -784,6 +856,94 @@ impl HudConfig {
 
         Ok(cfg)
     }
+
+    /// Returns all configured discrete state-sync groups, including the legacy
+    /// top-level group (named `"default"`) if configured, followed by every entry
+    /// in `state_syncs:`.
+    pub fn all_state_sync_groups(&self) -> Vec<(String, StateSyncGroupConfig)> {
+        let mut groups = Vec::new();
+        if let Some(region) = self.region {
+            if !self.states.is_empty() || !self.signals.is_empty() {
+                groups.push((
+                    "default".to_string(),
+                    StateSyncGroupConfig {
+                        region,
+                        mask: Some(self.mask),
+                        min_score: self.min_score,
+                        cycle_key: self.cycle_key.clone().unwrap_or_default(),
+                        deploy_key: self.deploy_key.clone(),
+                        tap_ms: self.tap_ms,
+                        switch_wait_ms: self.switch_wait_ms,
+                        max_cycles: self.max_cycles,
+                        states: self.states.clone(),
+                        absent_state: self.absent_state.clone(),
+                        signals: self.signals.clone(),
+                    },
+                ));
+            }
+        }
+        for (name, group) in &self.state_syncs {
+            let mut resolved = group.clone();
+            if resolved.mask.is_none() {
+                resolved.mask = Some(self.mask);
+            }
+            groups.push((name.clone(), resolved));
+        }
+        groups
+    }
+}
+
+fn validate_signal_rule(
+    scope: &str,
+    sig_name: &str,
+    rule: &SignalRule,
+    states: &BTreeMap<String, PathBuf>,
+    absent_state: Option<&str>,
+    deploy_key: Option<&str>,
+) -> Result<(), String> {
+    let has_state = |s: &str| states.contains_key(s) || absent_state == Some(s);
+    if !has_state(&rule.want_state) {
+        return Err(format!(
+            "{scope} signal '{sig_name}' references unknown state '{}'",
+            rule.want_state
+        ));
+    }
+    if rule.deploy_on_hold && deploy_key.is_none() {
+        return Err(format!(
+            "{scope} signal '{sig_name}' has deploy_on_hold=true but no deploy_key is configured"
+        ));
+    }
+    if let Some(ref ret) = rule.return_to {
+        if !has_state(&ret.state) {
+            return Err(format!(
+                "{scope} signal '{sig_name}' return_to references unknown state '{}'",
+                ret.state
+            ));
+        }
+        if !(ret.min_fill_ratio > 0.0 && ret.min_fill_ratio <= 1.0) {
+            return Err(format!(
+                "{scope} signal '{sig_name}' return_to.min_fill_ratio ({}) must be in (0.0, 1.0]",
+                ret.min_fill_ratio
+            ));
+        }
+        if ret.poll_ms < 50 || ret.poll_ms > 5_000 {
+            return Err(format!(
+                "{scope} signal '{sig_name}' return_to.poll_ms ({}) must be in 50..=5000",
+                ret.poll_ms
+            ));
+        }
+        if ret.confirm_checks == 0 {
+            return Err(format!(
+                "{scope} signal '{sig_name}' return_to.confirm_checks must be >= 1"
+            ));
+        }
+        if ret.max_wait_ms == 0 {
+            return Err(format!(
+                "{scope} signal '{sig_name}' return_to.max_wait_ms must be >= 1"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -972,6 +1132,88 @@ axis_holds:
     arm_min: -50.0
     arm_max: 50.0
     failsafe_axis_value: 1.5
+"#,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parses_and_validates_multi_group_state_syncs_and_absent_state() {
+        let cfg = load_yaml(
+            r#"
+region: { x: 10, y: 10, w: 100, h: 20 }
+cycle_key: key:KEY_V
+deploy_key: key:KEY_X
+states:
+  state_a: a.ppm
+  state_b: b.ppm
+signals:
+  sig_a:
+    want_state: state_a
+state_syncs:
+  gear:
+    region: { x: 200, y: 300, w: 60, h: 24 }
+    cycle_key: key:KEY_G
+    states:
+      down: gear_down.ppm
+    absent_state: up
+    signals:
+      gear_down:
+        want_state: down
+        deploy_on_hold: false
+      gear_up:
+        want_state: up
+        deploy_on_hold: false
+"#,
+        )
+        .expect("valid multi-group state_syncs config");
+
+        let groups = cfg.all_state_sync_groups();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0, "default");
+        assert_eq!(groups[1].0, "gear");
+        assert_eq!(groups[1].1.absent_state.as_deref(), Some("up"));
+        assert!(groups[1].1.states.contains_key("down"));
+
+        // Reject duplicate signal across top-level and state_syncs.
+        assert!(load_yaml(
+            r#"
+region: { x: 10, y: 10, w: 100, h: 20 }
+cycle_key: key:KEY_V
+deploy_key: key:KEY_X
+states:
+  state_a: a.ppm
+signals:
+  dup_sig:
+    want_state: state_a
+state_syncs:
+  other:
+    region: { x: 20, y: 20, w: 40, h: 20 }
+    cycle_key: key:KEY_G
+    states:
+      down: down.ppm
+    signals:
+      dup_sig:
+        want_state: down
+        deploy_on_hold: false
+"#,
+        )
+        .is_err());
+
+        // Reject absent_state colliding with states key.
+        assert!(load_yaml(
+            r#"
+state_syncs:
+  gear:
+    region: { x: 20, y: 20, w: 40, h: 20 }
+    cycle_key: key:KEY_G
+    states:
+      down: down.ppm
+    absent_state: down
+    signals:
+      gear_down:
+        want_state: down
+        deploy_on_hold: false
 "#,
         )
         .is_err());

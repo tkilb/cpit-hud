@@ -18,6 +18,7 @@ use clap::{Parser, Subcommand};
 use crate::axis_hold::{AxisHoldController, StepOutcome};
 use crate::config::{
     AxisHoldConfig, ColorMaskConfig, HudConfig, ModeKeyword, ModeTarget, Region, ReturnToConfig,
+    StateSyncGroupConfig,
 };
 use crate::digits::{extract_glyph_crops, glyph_filename, GlyphSet};
 use crate::ipc::{
@@ -196,11 +197,15 @@ fn cmd_extract_glyphs(
 fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
     let cfg = HudConfig::load(config_path)?;
 
-    let matcher = if !cfg.states.is_empty() {
-        Some(TemplateMatcher::load(cfg.mask, cfg.min_score, &cfg.states)?)
-    } else {
-        None
-    };
+    let sync_groups = cfg.all_state_sync_groups();
+    let mut group_matchers: Vec<(String, StateSyncGroupConfig, TemplateMatcher)> = Vec::new();
+    for (group_name, group) in sync_groups {
+        if !group.states.is_empty() {
+            let mask = group.mask.unwrap_or(cfg.mask);
+            let matcher = TemplateMatcher::load(mask, group.min_score, &group.states)?;
+            group_matchers.push((group_name, group, matcher));
+        }
+    }
 
     let mut hold_glyphs = BTreeMap::new();
     for (name, hold) in &cfg.axis_holds {
@@ -220,8 +225,8 @@ fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
         (0, 0)
     };
 
-    if let (Some(region), Some(matcher)) = (cfg.region, matcher.as_ref()) {
-        let region = region.offset(ox, oy);
+    for (group_name, group, matcher) in &group_matchers {
+        let region = group.region.offset(ox, oy);
         let t0 = Instant::now();
         let img = capture_region(region)?;
         let capture_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -231,7 +236,7 @@ fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
         let match_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
         println!(
-            "[state_sync] Capture: {:.2} ms | Match: {:.2} ms | Region: {}",
+            "[state_sync:{group_name}] Capture: {:.2} ms | Match: {:.2} ms | Region: {}",
             capture_ms,
             match_ms,
             region.grim_geometry()
@@ -241,37 +246,44 @@ fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
         }
         match result.best {
             Some((name, score)) => println!("  Detected state: {name} ({score:.3})"),
-            None => println!(
-                "  Detected state: (none above min_score {:.2})",
-                cfg.min_score
-            ),
+            None => match group.absent_state.as_deref() {
+                Some(absent) => println!(
+                    "  Detected state: {absent} (absent; no template above min_score {:.2})",
+                    group.min_score
+                ),
+                None => println!(
+                    "  Detected state: (none above min_score {:.2})",
+                    group.min_score
+                ),
+            },
         }
-    }
 
-    for (sig_name, rule) in &cfg.signals {
-        let Some(ref ret) = rule.return_to else {
-            continue;
-        };
-        let Some(ready_region) = ret.ready_region else {
-            continue;
-        };
-        let ready_region = ready_region.offset(ox, oy);
-        let mask_cfg = ret.ready_mask.unwrap_or(cfg.mask);
-        let t0 = Instant::now();
-        let img = capture_region(ready_region)?;
-        let cap_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let mask = BinaryMask::from_ppm(&img, &mask_cfg);
-        let fill = mask.fill_ratio();
-        let ready = fill >= ret.min_fill_ratio;
-        println!(
-            "[return_to:{sig_name} -> {}] Capture: {:.2} ms | Region: {} | fill = {:.3} (min {:.2}) -> {}",
-            ret.state,
-            cap_ms,
-            ready_region.grim_geometry(),
-            fill,
-            ret.min_fill_ratio,
-            if ready { "READY" } else { "NOT READY" }
-        );
+        let default_mask = group.mask.unwrap_or(cfg.mask);
+        for (sig_name, rule) in &group.signals {
+            let Some(ref ret) = rule.return_to else {
+                continue;
+            };
+            let Some(ready_region) = ret.ready_region else {
+                continue;
+            };
+            let ready_region = ready_region.offset(ox, oy);
+            let mask_cfg = ret.ready_mask.unwrap_or(default_mask);
+            let t0 = Instant::now();
+            let img = capture_region(ready_region)?;
+            let cap_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let mask = BinaryMask::from_ppm(&img, &mask_cfg);
+            let fill = mask.fill_ratio();
+            let ready = fill >= ret.min_fill_ratio;
+            println!(
+                "[return_to:{group_name}:{sig_name} -> {}] Capture: {:.2} ms | Region: {} | fill = {:.3} (min {:.2}) -> {}",
+                ret.state,
+                cap_ms,
+                ready_region.grim_geometry(),
+                fill,
+                ret.min_fill_ratio,
+                if ready { "READY" } else { "NOT READY" }
+            );
+        }
     }
 
     for (name, hold) in &cfg.axis_holds {
@@ -502,7 +514,9 @@ fn read_hold_regions_tracked(
     Option<digits::NumericRead>,
 )> {
     let eff_val = cfg.value_region.offset(win_origin.0, win_origin.1);
-    let eff_rate = cfg.rate_region.map(|r| r.offset(win_origin.0, win_origin.1));
+    let eff_rate = cfg
+        .rate_region
+        .map(|r| r.offset(win_origin.0, win_origin.1));
     let eff_mon = cfg
         .hold_below
         .as_ref()
@@ -1267,11 +1281,18 @@ fn spawn_axis_hold_worker(
 
 fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), String> {
     let cfg = HudConfig::load(config_path)?;
-    let matcher = if !cfg.signals.is_empty() {
-        Some(TemplateMatcher::load(cfg.mask, cfg.min_score, &cfg.states)?)
-    } else {
-        None
-    };
+    let mut loaded_sync_groups: Vec<(String, StateSyncGroupConfig, TemplateMatcher)> = Vec::new();
+    for (group_name, group) in cfg.all_state_sync_groups() {
+        if !group.signals.is_empty() {
+            let mask = group.mask.unwrap_or(cfg.mask);
+            let matcher = TemplateMatcher::load(mask, group.min_score, &group.states)?;
+            loaded_sync_groups.push((group_name, group, matcher));
+        }
+    }
+    let total_state_signals: usize = loaded_sync_groups
+        .iter()
+        .map(|(_, g, _)| g.signals.len())
+        .sum();
 
     // Map controller name -> (AxisHoldConfig, GlyphSet)
     let mut hold_by_name: BTreeMap<String, (AxisHoldConfig, Arc<GlyphSet>)> = BTreeMap::new();
@@ -1323,8 +1344,8 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
         ));
     }
     eprintln!(
-        "[cpit-hud] connected to cpit v{cpit_ver} (protocol v{proto_ver}), watching {} state signal(s) and {} axis_hold(s)",
-        cfg.signals.len(),
+        "[cpit-hud] connected to cpit v{cpit_ver} (protocol v{proto_ver}), watching {total_state_signals} state signal(s) across {} group(s) and {} axis_hold(s)",
+        loaded_sync_groups.len(),
         hold_by_name.len()
     );
 
@@ -1332,9 +1353,21 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
         .connect_watch()
         .map_err(|e| format!("failed to subscribe to cpit watch: {e}"))?;
 
-    let state_sync_actor = matcher.map(|matcher| {
-        spawn_state_sync_actor(socket_path.to_path_buf(), cfg.clone(), matcher, verbose)
-    });
+    let mut state_sync_actors: Vec<StateSyncActorHandle> = Vec::new();
+    let mut signal_to_sync_actor: BTreeMap<String, usize> = BTreeMap::new();
+    for (_group_name, group, matcher) in loaded_sync_groups {
+        let actor_idx = state_sync_actors.len();
+        for sig_name in group.signals.keys() {
+            signal_to_sync_actor.insert(sig_name.clone(), actor_idx);
+        }
+        state_sync_actors.push(spawn_state_sync_actor(
+            socket_path.to_path_buf(),
+            group,
+            matcher,
+            cfg.window_relative,
+            verbose,
+        ));
+    }
 
     let mut active_holds: BTreeMap<String, RunningAxisHold> = BTreeMap::new();
     let mut step_rates: BTreeMap<String, f32> = BTreeMap::new();
@@ -1347,7 +1380,7 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
                 if e.kind() == std::io::ErrorKind::UnexpectedEof
                     || e.kind() == std::io::ErrorKind::ConnectionReset =>
             {
-                if let Some(actor) = state_sync_actor {
+                for actor in state_sync_actors {
                     actor.shutdown();
                 }
                 for mut h in active_holds.into_values() {
@@ -1357,7 +1390,7 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
                 return Ok(());
             }
             Err(e) => {
-                if let Some(actor) = state_sync_actor {
+                for actor in state_sync_actors {
                     actor.shutdown();
                 }
                 for mut h in active_holds.into_values() {
@@ -1370,7 +1403,7 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
         // If configured for a specific profile, ignore signals and disarm active holds when another profile is active.
         if let Some(ref want_profile) = cfg.profile {
             if snap.profile != *want_profile {
-                if let Some(ref actor) = state_sync_actor {
+                for actor in &state_sync_actors {
                     actor.send(StateSyncMsg::ProfileMismatch);
                 }
                 for (_, mut h) in std::mem::take(&mut active_holds) {
@@ -1384,14 +1417,12 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
             continue;
         };
 
-        // 1. Discrete state-sync signal handling (serialized on its single-owner actor thread).
-        if let Some(ref actor) = state_sync_actor {
-            if cfg.signals.contains_key(&name) {
-                actor.send(StateSyncMsg::Signal {
-                    name: name.clone(),
-                    active,
-                });
-            }
+        // 1. Discrete state-sync signal handling (serialized per group actor thread).
+        if let Some(&actor_idx) = signal_to_sync_actor.get(&name) {
+            state_sync_actors[actor_idx].send(StateSyncMsg::Signal {
+                name: name.clone(),
+                active,
+            });
         }
 
         // 2. Closed-loop `axis_holds` primary signal handling (active = arm, inactive = disarm).
@@ -1605,17 +1636,18 @@ struct PendingReturn {
 
 fn spawn_state_sync_actor(
     socket_path: PathBuf,
-    cfg: HudConfig,
+    group: StateSyncGroupConfig,
     matcher: TemplateMatcher,
+    window_relative: bool,
     verbose: bool,
 ) -> StateSyncActorHandle {
     let (tx, rx) = mpsc::channel();
     let handle = thread::spawn(move || {
         let io = LiveStateSyncIo {
             client: CpitClient::new(&socket_path),
-            window_relative: cfg.window_relative,
+            window_relative,
         };
-        run_state_sync_actor(&io, &cfg, &matcher, &rx, verbose);
+        run_state_sync_actor(&io, &group, &matcher, &rx, verbose);
     });
     StateSyncActorHandle {
         tx,
@@ -1625,7 +1657,7 @@ fn spawn_state_sync_actor(
 
 fn run_state_sync_actor<I: StateSyncIo>(
     io: &I,
-    cfg: &HudConfig,
+    cfg: &StateSyncGroupConfig,
     matcher: &TemplateMatcher,
     rx: &Receiver<StateSyncMsg>,
     verbose: bool,
@@ -1700,7 +1732,7 @@ fn run_state_sync_actor<I: StateSyncIo>(
 /// Processes a single incoming message on the state-sync actor. Returns `true` on `Shutdown`.
 fn handle_state_sync_msg<I: StateSyncIo>(
     io: &I,
-    cfg: &HudConfig,
+    cfg: &StateSyncGroupConfig,
     matcher: &TemplateMatcher,
     msg: StateSyncMsg,
     deploy_held_by: &mut Option<String>,
@@ -1762,7 +1794,11 @@ fn handle_state_sync_msg<I: StateSyncIo>(
     false
 }
 
-fn release_deploy<I: StateSyncIo>(io: &I, cfg: &HudConfig, deploy_held_by: &mut Option<String>) {
+fn release_deploy<I: StateSyncIo>(
+    io: &I,
+    cfg: &StateSyncGroupConfig,
+    deploy_held_by: &mut Option<String>,
+) {
     if deploy_held_by.take().is_some() {
         if let Some(ref deploy_key) = cfg.deploy_key {
             if let Err(e) = io.hold(deploy_key, false) {
@@ -1776,7 +1812,7 @@ fn release_deploy<I: StateSyncIo>(io: &I, cfg: &HudConfig, deploy_held_by: &mut 
 /// message was drained from `rx` during the tick.
 fn step_pending_return<I: StateSyncIo>(
     io: &I,
-    cfg: &HudConfig,
+    cfg: &StateSyncGroupConfig,
     matcher: &TemplateMatcher,
     rx: &Receiver<StateSyncMsg>,
     deploy_held_by: &mut Option<String>,
@@ -1809,7 +1845,7 @@ fn step_pending_return<I: StateSyncIo>(
                         return false;
                     }
                 };
-                let mask_cfg = pr.rule.ready_mask.unwrap_or(cfg.mask);
+                let mask_cfg = pr.rule.ready_mask.or(cfg.mask).unwrap_or_default();
                 let fill = BinaryMask::from_ppm(&img, &mask_cfg).fill_ratio();
                 if verbose {
                     eprintln!(
@@ -1849,12 +1885,8 @@ fn step_pending_return<I: StateSyncIo>(
             }
         }
         ReturnPhase::Confirming { confirmed } => {
-            let Some(region) = cfg.region else {
-                *pending_return = None;
-                return false;
-            };
             let (ox, oy) = io.resolve_origin();
-            let img = match io.capture(region.offset(ox, oy)) {
+            let img = match io.capture(cfg.region.offset(ox, oy)) {
                 Ok(i) => i,
                 Err(e) => {
                     if verbose {
@@ -1863,7 +1895,7 @@ fn step_pending_return<I: StateSyncIo>(
                     return false;
                 }
             };
-            let best = matcher.classify(&img).best;
+            let best = classify_with_absent(matcher, &img, cfg.absent_state.as_deref());
             match best {
                 Some((ref current, score)) if current == &pr.rule.state => {
                     let next_confirmed = confirmed + 1;
@@ -1923,17 +1955,29 @@ fn step_pending_return<I: StateSyncIo>(
     false
 }
 
+fn classify_with_absent(
+    matcher: &TemplateMatcher,
+    img: &PpmImage,
+    absent_state: Option<&str>,
+) -> Option<(String, f32)> {
+    match matcher.classify(img).best {
+        Some(hit) => Some(hit),
+        None => absent_state.map(|s| (s.to_string(), 0.0)),
+    }
+}
+
 fn ensure_hud_state<I: StateSyncIo>(
     io: &I,
-    cfg: &HudConfig,
+    cfg: &StateSyncGroupConfig,
     matcher: &TemplateMatcher,
     want_state: &str,
 ) -> bool {
-    let (Some(region), Some(cycle_key)) = (cfg.region, cfg.cycle_key.as_deref()) else {
+    if cfg.cycle_key.is_empty() {
         return false;
-    };
+    }
+    let cycle_key = cfg.cycle_key.as_str();
     let (ox, oy) = io.resolve_origin();
-    let region = region.offset(ox, oy);
+    let region = cfg.region.offset(ox, oy);
     for attempt in 0..=cfg.max_cycles {
         let img = match io.capture(region) {
             Ok(i) => i,
@@ -1942,7 +1986,7 @@ fn ensure_hud_state<I: StateSyncIo>(
                 return false;
             }
         };
-        let best = matcher.classify(&img).best;
+        let best = classify_with_absent(matcher, &img, cfg.absent_state.as_deref());
         match best {
             Some((ref current, score)) if current == want_state => {
                 if attempt > 0 {
@@ -2086,7 +2130,7 @@ mod tests {
         fn sleep(&self, _dur: Duration) {}
     }
 
-    fn test_cfg_and_matcher(max_wait_ms: u64) -> (HudConfig, TemplateMatcher) {
+    fn test_cfg_and_matcher(max_wait_ms: u64) -> (StateSyncGroupConfig, TemplateMatcher) {
         let mask_cfg = ColorMaskConfig::default();
         let mut templates = BTreeMap::new();
         templates.insert(
@@ -2125,20 +2169,18 @@ mod tests {
             },
         );
 
-        let cfg = HudConfig {
-            profile: None,
-            window_relative: false,
-            region: Some(STATE_REGION),
-            mask: mask_cfg,
+        let cfg = StateSyncGroupConfig {
+            region: STATE_REGION,
+            mask: Some(mask_cfg),
             min_score: 0.45,
-            cycle_key: Some("key:KEY_V".to_string()),
+            cycle_key: "key:KEY_V".to_string(),
             deploy_key: Some("key:KEY_X".to_string()),
             tap_ms: 40,
             switch_wait_ms: 120,
             max_cycles: 2,
             states: BTreeMap::new(),
+            absent_state: None,
             signals,
-            axis_holds: BTreeMap::new(),
         };
         (cfg, matcher)
     }
@@ -2339,5 +2381,110 @@ mod tests {
         // Explicit reset unlatches cleanly.
         tracker.reset();
         assert!(!tracker.latched);
+    }
+
+    #[test]
+    fn absent_state_syncs_two_position_switch_without_redundant_taps() {
+        let mask_cfg = ColorMaskConfig::default();
+        let present_img = make_state_img(true);
+        let blank_img = PpmImage {
+            width: 4,
+            height: 2,
+            rgb: [10u8, 10, 10].repeat(8),
+        };
+
+        let mut templates = BTreeMap::new();
+        templates.insert(
+            "down".to_string(),
+            BinaryMask::from_ppm(&present_img, &mask_cfg),
+        );
+        let matcher = TemplateMatcher::from_templates(mask_cfg, 0.45, templates);
+
+        let mut signals = BTreeMap::new();
+        signals.insert(
+            "gear_down".to_string(),
+            SignalRule {
+                want_state: "down".to_string(),
+                deploy_on_hold: false,
+                return_to: None,
+            },
+        );
+        signals.insert(
+            "gear_up".to_string(),
+            SignalRule {
+                want_state: "up".to_string(),
+                deploy_on_hold: false,
+                return_to: None,
+            },
+        );
+
+        let group = StateSyncGroupConfig {
+            region: STATE_REGION,
+            mask: Some(mask_cfg),
+            min_score: 0.45,
+            cycle_key: "key:KEY_G".to_string(),
+            deploy_key: None,
+            tap_ms: 40,
+            switch_wait_ms: 100,
+            max_cycles: 1,
+            states: BTreeMap::new(),
+            absent_state: Some("up".to_string()),
+            signals,
+        };
+
+        struct PresenceIo {
+            present: RefCell<bool>,
+            present_img: PpmImage,
+            blank_img: PpmImage,
+            taps: RefCell<Vec<String>>,
+        }
+
+        impl StateSyncIo for PresenceIo {
+            fn resolve_origin(&self) -> (i32, i32) {
+                (0, 0)
+            }
+            fn capture(&self, _region: Region) -> Result<PpmImage, String> {
+                Ok(if *self.present.borrow() {
+                    self.present_img.clone()
+                } else {
+                    self.blank_img.clone()
+                })
+            }
+            fn tap(&self, target: &str, _duration_ms: u32) -> Result<(), String> {
+                self.taps.borrow_mut().push(target.to_string());
+                let mut p = self.present.borrow_mut();
+                *p = !*p;
+                Ok(())
+            }
+            fn hold(&self, _target: &str, _active: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn sleep(&self, _dur: Duration) {}
+        }
+
+        let io = PresenceIo {
+            present: RefCell::new(true), // starts gear down
+            present_img,
+            blank_img,
+            taps: RefCell::new(Vec::new()),
+        };
+
+        // Already down -> requesting down sends NO tap.
+        assert!(ensure_hud_state(&io, &group, &matcher, "down"));
+        assert!(io.taps.borrow().is_empty());
+
+        // Requesting up -> taps KEY_G once and confirms absent ("up").
+        assert!(ensure_hud_state(&io, &group, &matcher, "up"));
+        assert_eq!(*io.taps.borrow(), vec!["key:KEY_G".to_string()]);
+        assert!(!*io.present.borrow());
+
+        // Already up -> requesting up again sends NO tap.
+        assert!(ensure_hud_state(&io, &group, &matcher, "up"));
+        assert_eq!(io.taps.borrow().len(), 1);
+
+        // Requesting down -> taps KEY_G once and confirms present ("down").
+        assert!(ensure_hud_state(&io, &group, &matcher, "down"));
+        assert_eq!(io.taps.borrow().len(), 2);
+        assert!(*io.present.borrow());
     }
 }
