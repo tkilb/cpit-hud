@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::config::{TelemetryConfig, TelemetryLedConfig};
+use crate::config::{HttpCommandConfig, TelemetryConfig, TelemetryLedConfig};
 use crate::ipc::CpitClient;
 
 /// Result of querying the live SSE telemetry cache for an `axis_hold` tick.
@@ -259,6 +259,66 @@ pub fn fetch_one_frame(cfg: &TelemetryConfig, timeout: Duration) -> Result<Value
         }
     }
     Err("timed out waiting for SSE JSON frame".into())
+}
+
+/// Selects `toggle_body` if telemetry is fresh and `toggle_field == toggle_when_equals`,
+/// otherwise returns `body`.
+pub fn select_http_command_body<'a>(
+    rule: &'a HttpCommandConfig,
+    store: Option<&TelemetryStore>,
+) -> &'a Value {
+    if let (Some(store), Some(ref field), Some(ref expected), Some(ref toggle_body)) = (
+        store,
+        &rule.toggle_field,
+        &rule.toggle_when_equals,
+        &rule.toggle_body,
+    ) {
+        if let TelemetryScalar::Fresh(Some(raw)) = store.read_string(field) {
+            if raw == *expected {
+                return toggle_body;
+            }
+        }
+    }
+    &rule.body
+}
+
+/// Sends a single local HTTP/1.1 `POST` with a JSON body and verifies a `2xx` status line.
+pub fn post_json(url: &str, body: &Value, timeout: Duration) -> Result<(), String> {
+    let (host_port, host_header, path) = parse_http_url(url)?;
+    let payload = serde_json::to_vec(body).map_err(|e| format!("serialize JSON: {e}"))?;
+    let mut stream =
+        TcpStream::connect(&host_port).map_err(|e| format!("connect {host_port}: {e}"))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| format!("set_read_timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| format!("set_write_timeout: {e}"))?;
+
+    let header = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream
+        .write_all(header.as_bytes())
+        .and_then(|()| stream.write_all(&payload))
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("write POST {url}: {e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader
+        .read_line(&mut status_line)
+        .map_err(|e| format!("read POST status: {e}"))?;
+    let ok = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .is_some_and(|code| (200..300).contains(&code));
+    if !ok {
+        return Err(format!("HTTP POST {url} failed: {}", status_line.trim()));
+    }
+    Ok(())
 }
 
 /// Evaluates a single `TelemetryLedConfig` against a JSON frame.
@@ -704,6 +764,35 @@ mod tests {
                 Some("missionRunning")
             ),
             0
+        );
+    }
+
+    #[test]
+    fn select_http_command_body_toggles_when_telemetry_matches() {
+        let rule = HttpCommandConfig {
+            url: "http://127.0.0.1:5005/command".into(),
+            body: serde_json::json!({ "cmd": "combat-mode.set", "group": "aa" }),
+            toggle_field: Some("combatMode".into()),
+            toggle_when_equals: Some("aa".into()),
+            toggle_body: Some(serde_json::json!({ "cmd": "combat-mode.set", "group": "all" })),
+        };
+        let store_all = TelemetryStore::from_value_for_test(
+            serde_json::json!({ "combatMode": "all" }),
+            None,
+            1000,
+        );
+        let store_aa = TelemetryStore::from_value_for_test(
+            serde_json::json!({ "combatMode": "aa" }),
+            None,
+            1000,
+        );
+        assert_eq!(
+            select_http_command_body(&rule, Some(&store_all)),
+            &rule.body
+        );
+        assert_eq!(
+            select_http_command_body(&rule, Some(&store_aa)),
+            rule.toggle_body.as_ref().unwrap()
         );
     }
 }

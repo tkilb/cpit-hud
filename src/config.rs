@@ -235,6 +235,23 @@ const fn default_led_on() -> u32 {
     1
 }
 
+/// Generic CPit `signal:<name>` -> local HTTP POST JSON command rule (`http_commands:`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HttpCommandConfig {
+    /// Local HTTP endpoint URL (e.g. `http://127.0.0.1:5005/command`).
+    pub url: String,
+    /// JSON payload posted on signal rising edge.
+    pub body: serde_json::Value,
+    /// Optional telemetry dot-path field checked before posting; if its stringified value
+    /// already equals `toggle_when_equals`, posts `toggle_body` instead of `body`.
+    #[serde(default)]
+    pub toggle_field: Option<String>,
+    #[serde(default)]
+    pub toggle_when_equals: Option<String>,
+    #[serde(default)]
+    pub toggle_body: Option<serde_json::Value>,
+}
+
 /// Generic telemetry-driven CPit `sysfs` LED rule (`telemetry_leds:` list).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelemetryLedConfig {
@@ -717,6 +734,9 @@ pub struct HudConfig {
     /// Optional list of telemetry-driven CPit `sysfs` LED rules (driven on SSE value change).
     #[serde(default)]
     pub telemetry_leds: Vec<TelemetryLedConfig>,
+    /// Optional map of `<cpit_signal_name> -> HttpCommandConfig` for local HTTP JSON commands.
+    #[serde(default)]
+    pub http_commands: BTreeMap<String, HttpCommandConfig>,
     /// Optional map of `<controller_name> -> AxisHoldConfig` for closed-loop HUD numeric controllers.
     #[serde(default)]
     pub axis_holds: BTreeMap<String, AxisHoldConfig>,
@@ -894,6 +914,23 @@ impl HudConfig {
             }
             if led.field.trim().is_empty() {
                 return Err(format!("telemetry_leds[{idx}]: `field` must not be empty"));
+            }
+        }
+
+        for (sig_name, cmd) in &cfg.http_commands {
+            if !cmd.url.starts_with("http://") {
+                return Err(format!(
+                    "http_commands.{sig_name}: url '{}' must start with 'http://'",
+                    cmd.url
+                ));
+            }
+            let toggle_count = usize::from(cmd.toggle_field.is_some())
+                + usize::from(cmd.toggle_when_equals.is_some())
+                + usize::from(cmd.toggle_body.is_some());
+            if toggle_count != 0 && toggle_count != 3 {
+                return Err(format!(
+                    "http_commands.{sig_name}: toggle_field, toggle_when_equals, and toggle_body must be set together"
+                ));
             }
         }
 

@@ -27,8 +27,8 @@ use crate::ipc::{
     EXPECTED_PROTOCOL_VERSION,
 };
 use crate::telemetry::{
-    eval_telemetry_led, fetch_one_frame, lookup_f32, lookup_ratio, lookup_scalar_string,
-    TelemetryRead, TelemetryScalar, TelemetryStore, TelemetrySubscriber,
+    eval_telemetry_led, fetch_one_frame, lookup_f32, lookup_ratio, lookup_scalar_string, post_json,
+    select_http_command_body, TelemetryRead, TelemetryScalar, TelemetryStore, TelemetrySubscriber,
 };
 use crate::vision::{active_window_origin, capture_region, BinaryMask, PpmImage, TemplateMatcher};
 
@@ -1634,6 +1634,22 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
                 name: name.clone(),
                 active,
             });
+        }
+
+        // 1b. Local HTTP JSON commands (rising edge; dispatched asynchronously so watch never stalls).
+        if active {
+            if let Some(http_cmd) = cfg.http_commands.get(&name) {
+                let url = http_cmd.url.clone();
+                let body = select_http_command_body(http_cmd, telemetry_store.as_ref()).clone();
+                let sig_label = name.clone();
+                thread::spawn(move || {
+                    if let Err(e) = post_json(&url, &body, Duration::from_secs(1)) {
+                        eprintln!("[cpit-hud] http_command '{sig_label}' failed: {e}");
+                    } else if verbose {
+                        eprintln!("[cpit-hud] http_command '{sig_label}' -> {url} {body}");
+                    }
+                });
+            }
         }
 
         // 2. Closed-loop `axis_holds` primary signal handling (active = arm, inactive = disarm).
