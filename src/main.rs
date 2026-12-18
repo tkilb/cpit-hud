@@ -2,6 +2,7 @@ mod axis_hold;
 mod config;
 mod digits;
 mod ipc;
+mod telemetry;
 mod vision;
 
 use std::collections::BTreeMap;
@@ -24,6 +25,9 @@ use crate::digits::{extract_glyph_crops, glyph_filename, GlyphSet};
 use crate::ipc::{
     default_socket_path, read_frame, CpitClient, TelemetryEvent, TelemetrySnapshot,
     EXPECTED_PROTOCOL_VERSION,
+};
+use crate::telemetry::{
+    fetch_one_frame, lookup_f32, TelemetryRead, TelemetryStore, TelemetrySubscriber,
 };
 use crate::vision::{active_window_origin, capture_region, BinaryMask, PpmImage, TemplateMatcher};
 
@@ -315,7 +319,44 @@ fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
         }
     }
 
+    let telem_frame = if let Some(ref telem_cfg) = cfg.telemetry {
+        match fetch_one_frame(telem_cfg, Duration::from_millis(1500)) {
+            Ok(v) => {
+                println!(
+                    "[telemetry] Connected to {} (live SSE frame received)",
+                    telem_cfg.url
+                );
+                Some(v)
+            }
+            Err(e) => {
+                println!(
+                    "[telemetry] {} unavailable ({e}); falling back to HUD OCR",
+                    telem_cfg.url
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     for (name, hold) in &cfg.axis_holds {
+        if let (Some(ref frame), Some(ref vf)) = (&telem_frame, &hold.value_field) {
+            let val = lookup_f32(frame, vf);
+            let rate = hold
+                .rate_field
+                .as_deref()
+                .and_then(|f| lookup_f32(frame, f));
+            let mon = hold
+                .hold_below
+                .as_ref()
+                .and_then(|hb| hb.field.as_deref())
+                .and_then(|f| lookup_f32(frame, f));
+            println!(
+                "[axis_hold:{name}] [telemetry] {vf}={val:?} rate={rate:?} hold_below={mon:?}"
+            );
+            continue;
+        }
         let glyphs = &hold_glyphs[name];
         let t0 = Instant::now();
         let mut tracked_dy = 0i32;
@@ -526,6 +567,56 @@ fn resolve_origin(window_relative: bool) -> (i32, i32) {
     }
 }
 
+fn numeric_read_from_telemetry(value: Option<f32>) -> digits::NumericRead {
+    digits::NumericRead {
+        value,
+        text: value.map_or_else(|| "none".to_string(), |v| format!("{v:.2}")),
+        glyphs: Vec::new(),
+    }
+}
+
+/// Reads `value`, optional `rate`, and optional `hold_below` for an `axis_hold` tick,
+/// preferring live SSE JSON telemetry when configured and fresh, and falling back
+/// automatically to `grim` HUD OCR when telemetry is disconnected or stale.
+#[allow(clippy::type_complexity)]
+fn read_hold_values(
+    cfg: &AxisHoldConfig,
+    glyphs: &GlyphSet,
+    telemetry: Option<&TelemetryStore>,
+    win_origin: (i32, i32),
+    tracked_dy: &mut i32,
+) -> Option<(
+    digits::NumericRead,
+    Option<digits::NumericRead>,
+    Option<digits::NumericRead>,
+)> {
+    if let (Some(store), Some(ref val_field)) = (telemetry, &cfg.value_field) {
+        let mon_field = cfg.hold_below.as_ref().and_then(|hb| hb.field.as_deref());
+        match store.read_fields(val_field, cfg.rate_field.as_deref(), mon_field) {
+            TelemetryRead::Fresh {
+                value,
+                rate,
+                monitor,
+            } => {
+                // If `value_field` is missing in a fresh frame (e.g. menu ping frame), treat as inactive.
+                let v = value?;
+                let val_read = numeric_read_from_telemetry(Some(v));
+                let rate_read = cfg
+                    .rate_field
+                    .as_ref()
+                    .map(|_| numeric_read_from_telemetry(rate));
+                let mon_read = mon_field.map(|_| numeric_read_from_telemetry(monitor));
+                return Some((val_read, rate_read, mon_read));
+            }
+            TelemetryRead::Inactive => return None,
+            TelemetryRead::Unavailable => {
+                // Stream disconnected or stale -> fall back seamlessly to HUD OCR.
+            }
+        }
+    }
+    read_hold_regions_tracked(cfg, glyphs, win_origin, tracked_dy)
+}
+
 /// Captures all active regions for an `axis_hold` in a single `grim` call (when `search_y_margin > 0`,
 /// padded vertically by `±search_y_margin`) and reads `value`, optional `rate`, and optional `hold_below`.
 /// When `value` fails to parse at `*tracked_dy` and `search_y_margin > 0`, scans horizontal text bands
@@ -698,6 +789,7 @@ fn run_failsafe_or_standby(
     cfg: &AxisHoldConfig,
     ctrl: &mut AxisHoldController,
     glyphs: &GlyphSet,
+    telemetry: Option<&TelemetryStore>,
     worker_stop: &AtomicBool,
     armed_base_axis: Option<f32>,
     window_relative: bool,
@@ -761,7 +853,7 @@ fn run_failsafe_or_standby(
         if watch_recovery && last_probe.elapsed() >= probe_interval {
             last_probe = Instant::now();
             let win_origin = resolve_origin(window_relative);
-            let probe = read_hold_regions_tracked(cfg, glyphs, win_origin, tracked_dy)
+            let probe = read_hold_values(cfg, glyphs, telemetry, win_origin, tracked_dy)
                 .and_then(|(val_read, _, _)| val_read.value);
             if ctrl.try_arm(probe).is_ok() {
                 if let LiveModeCmd::MonitorTarget(t) = live_cmd {
@@ -787,12 +879,14 @@ fn run_failsafe_or_standby(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_axis_hold_worker(
     name: String,
     socket_path: PathBuf,
     cfg: AxisHoldConfig,
     initial_mode: LiveModeCmd,
     glyphs: Arc<GlyphSet>,
+    telemetry: Option<TelemetryStore>,
     window_relative: bool,
     verbose: bool,
 ) -> RunningAxisHold {
@@ -898,8 +992,14 @@ fn spawn_axis_hold_worker(
                 win_origin = resolve_origin(window_relative);
                 last_origin_refresh = Instant::now();
             }
-            let init_val = read_hold_regions_tracked(&cfg, &glyphs, win_origin, &mut tracked_dy)
-                .and_then(|(val_read, _, _)| val_read.value);
+            let init_val = read_hold_values(
+                &cfg,
+                &glyphs,
+                telemetry.as_ref(),
+                win_origin,
+                &mut tracked_dy,
+            )
+            .and_then(|(val_read, _, _)| val_read.value);
             match ctrl.try_arm(init_val) {
                 Ok(()) => {
                     armed_val = init_val;
@@ -925,6 +1025,7 @@ fn spawn_axis_hold_worker(
                             &cfg,
                             &mut ctrl,
                             &glyphs,
+                            telemetry.as_ref(),
                             &worker_stop,
                             armed_base_axis,
                             window_relative,
@@ -1037,11 +1138,16 @@ fn spawn_axis_hold_worker(
                 last_origin_refresh = Instant::now();
             }
 
-            let (val_read, rate_read, mon_read) =
-                match read_hold_regions_tracked(&cfg, &glyphs, win_origin, &mut tracked_dy) {
-                    Some((v, r, m)) => (Some(v), r, m),
-                    None => (None, None, None),
-                };
+            let (val_read, rate_read, mon_read) = match read_hold_values(
+                &cfg,
+                &glyphs,
+                telemetry.as_ref(),
+                win_origin,
+                &mut tracked_dy,
+            ) {
+                Some((v, r, m)) => (Some(v), r, m),
+                None => (None, None, None),
+            };
             let value = val_read.as_ref().and_then(|r| r.value);
             if window_relative && value.is_none() {
                 // Immediately refresh window origin on any unreadable frame so an accidental
@@ -1244,6 +1350,7 @@ fn spawn_axis_hold_worker(
                         &cfg,
                         &mut ctrl,
                         &glyphs,
+                        telemetry.as_ref(),
                         &worker_stop,
                         armed_base_axis,
                         window_relative,
@@ -1274,6 +1381,7 @@ fn spawn_axis_hold_worker(
                             &cfg,
                             &mut ctrl,
                             &glyphs,
+                            telemetry.as_ref(),
                             &worker_stop,
                             armed_base_axis,
                             window_relative,
@@ -1403,6 +1511,12 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
         ));
     }
 
+    let telemetry_sub = cfg
+        .telemetry
+        .clone()
+        .map(|tcfg| TelemetrySubscriber::spawn(tcfg, verbose));
+    let telemetry_store = telemetry_sub.as_ref().map(TelemetrySubscriber::store);
+
     let mut active_holds: BTreeMap<String, RunningAxisHold> = BTreeMap::new();
     let mut step_rates: BTreeMap<String, f32> = BTreeMap::new();
     let mut last_double_tap: BTreeMap<String, Instant> = BTreeMap::new();
@@ -1417,6 +1531,9 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
                 for actor in state_sync_actors {
                     actor.shutdown();
                 }
+                if let Some(sub) = telemetry_sub {
+                    sub.shutdown();
+                }
                 for mut h in active_holds.into_values() {
                     h.stop_and_zero(&client);
                 }
@@ -1426,6 +1543,9 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
             Err(e) => {
                 for actor in state_sync_actors {
                     actor.shutdown();
+                }
+                if let Some(sub) = telemetry_sub {
+                    sub.shutdown();
                 }
                 for mut h in active_holds.into_values() {
                     h.stop_and_zero(&client);
@@ -1472,6 +1592,7 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
                         hold_cfg.clone(),
                         LiveModeCmd::None,
                         Arc::clone(glyphs),
+                        telemetry_store.clone(),
                         cfg.window_relative,
                         verbose,
                     );
@@ -1557,6 +1678,7 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
                         cfg_for_mode,
                         cmd,
                         Arc::clone(glyphs),
+                        telemetry_store.clone(),
                         cfg.window_relative,
                         verbose,
                     );

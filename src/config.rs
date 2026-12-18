@@ -227,6 +227,30 @@ const fn default_hud_min_fill_ratio() -> f32 {
     0.02
 }
 
+const fn default_telemetry_stale_ms() -> u64 {
+    1_000
+}
+
+/// Optional generic local HTTP SSE JSON telemetry source (e.g. `http://127.0.0.1:5005/stream`).
+///
+/// When connected and fresh, `axis_holds` with `value_field` read exact floating-point
+/// values directly from telemetry with zero screen captures; if disconnected or stale,
+/// `cpit-hud` automatically falls back to `grim` HUD OCR.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TelemetryConfig {
+    /// Local HTTP SSE stream URL (`http://<host>:<port><path>`).
+    pub url: String,
+    /// Optional SSE event name filter (default: unnamed `"message"` events).
+    #[serde(default)]
+    pub event: Option<String>,
+    /// Optional dot-path boolean field; when explicitly `false`, telemetry is treated as inactive (e.g. menu).
+    #[serde(default)]
+    pub active_field: Option<String>,
+    /// Maximum age in milliseconds before telemetry is considered stale and falls back to OCR (`100..=30000`, default `1000`).
+    #[serde(default = "default_telemetry_stale_ms")]
+    pub stale_ms: u64,
+}
+
 /// Optional secondary numeric HUD monitor that latches the controlled axis to a fixed
 /// normalized value (e.g. `-1.0` for 0% idle) once the monitored readout stays `<= threshold`
 /// for `hold_ms` consecutive milliseconds.
@@ -234,6 +258,9 @@ const fn default_hud_min_fill_ratio() -> f32 {
 pub struct HoldBelowConfig {
     /// HUD numeric region to monitor (e.g. secondary altitude/clearance readout).
     pub region: Region,
+    /// Optional telemetry JSON dot-path field (e.g. `agl`) used instead of OCR when telemetry is fresh.
+    #[serde(default)]
+    pub field: Option<String>,
     /// Optional number of leading non-numeric spans to strip (e.g. `2` for `R[1.0m]`).
     #[serde(default)]
     pub strip_prefix: usize,
@@ -362,6 +389,9 @@ pub struct AxisHoldConfig {
     pub direct_rate: bool,
     /// Primary HUD numeric region (e.g. integer altimeter).
     pub value_region: Region,
+    /// Optional telemetry JSON dot-path field for primary value (e.g. `world.y` or `agl`).
+    #[serde(default)]
+    pub value_field: Option<String>,
     /// Optional number of leading non-numeric spans to strip from `value_region` (e.g. `2` for `R[15m]`).
     #[serde(default)]
     pub value_strip_prefix: usize,
@@ -371,6 +401,9 @@ pub struct AxisHoldConfig {
     /// Optional secondary HUD numeric region for direct rate-of-change readout (e.g. VSI in 0.1 m/s).
     #[serde(default)]
     pub rate_region: Option<Region>,
+    /// Optional telemetry JSON dot-path field for rate-of-change (e.g. `att.vs`).
+    #[serde(default)]
+    pub rate_field: Option<String>,
     /// Optional number of leading non-numeric spans to strip from `rate_region`.
     #[serde(default)]
     pub rate_strip_prefix: usize,
@@ -638,6 +671,9 @@ pub struct HudConfig {
     /// discrete HUD state-sync controls (e.g. countermeasures + landing gear).
     #[serde(default)]
     pub state_syncs: BTreeMap<String, StateSyncGroupConfig>,
+    /// Optional local HTTP SSE JSON telemetry source (eliminates screen capture when connected).
+    #[serde(default)]
+    pub telemetry: Option<TelemetryConfig>,
     /// Optional map of `<controller_name> -> AxisHoldConfig` for closed-loop HUD numeric controllers.
     #[serde(default)]
     pub axis_holds: BTreeMap<String, AxisHoldConfig>,
@@ -772,6 +808,21 @@ impl HudConfig {
                     group.absent_state.as_deref(),
                     group.deploy_key.as_deref(),
                 )?;
+            }
+        }
+
+        if let Some(ref telem) = cfg.telemetry {
+            if !telem.url.starts_with("http://") {
+                return Err(format!(
+                    "telemetry.url '{}' must start with 'http://'",
+                    telem.url
+                ));
+            }
+            if telem.stale_ms < 100 || telem.stale_ms > 30_000 {
+                return Err(format!(
+                    "telemetry.stale_ms ({}) must be in 100..=30000",
+                    telem.stale_ms
+                ));
             }
         }
 
