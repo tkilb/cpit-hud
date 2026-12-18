@@ -1995,8 +1995,8 @@ fn handle_state_sync_msg<I: StateSyncIo>(
                     reconcile_state.cooldown_until =
                         Some(Instant::now() + Duration::from_millis(rec.cooldown_ms));
                 }
-                ensure_hud_state(io, cfg, matcher, telemetry, &rule.want_state);
-                if rule.deploy_on_hold {
+                let synced = ensure_hud_state(io, cfg, matcher, telemetry, &rule.want_state);
+                if rule.deploy_on_hold && synced {
                     if let Some(ref deploy_key) = cfg.deploy_key {
                         if let Err(e) = io.hold(deploy_key, true) {
                             eprintln!("[cpit-hud] hold {deploy_key} on failed: {e}");
@@ -2004,6 +2004,11 @@ fn handle_state_sync_msg<I: StateSyncIo>(
                             *deploy_held_by = Some(name);
                         }
                     }
+                } else if rule.deploy_on_hold && !synced {
+                    eprintln!(
+                        "[cpit-hud] skipping deploy_key for '{name}': failed to confirm state '{}'",
+                        rule.want_state
+                    );
                 }
             } else {
                 if rule.deploy_on_hold && deploy_held_by.as_deref() == Some(name.as_str()) {
@@ -2414,11 +2419,35 @@ fn ensure_hud_state<I: StateSyncIo>(
                     eprintln!("[cpit-hud] tap {cycle_key} failed: {e}");
                     return false;
                 }
-                // Wait for the tap duration PLUS post-release HUD render settle time
-                // so the next capture never reads the pre-switch frame and double-flips.
-                io.sleep(Duration::from_millis(
-                    u64::from(cfg.tap_ms) + cfg.switch_wait_ms,
-                ));
+                let total_wait = Duration::from_millis(u64::from(cfg.tap_ms) + cfg.switch_wait_ms);
+                if telemetry.is_some() && cfg.state_field.is_some() {
+                    // Poll in-memory telemetry every 15 ms so we break out the instant
+                    // the game confirms the switch, while still waiting up to `total_wait`
+                    // before ever retrying a second cycle tap.
+                    let step = Duration::from_millis(15);
+                    let mut elapsed = Duration::ZERO;
+                    while elapsed < total_wait {
+                        let nap = step.min(total_wait - elapsed);
+                        io.sleep(nap);
+                        elapsed += nap;
+                        if let Some((ref cur, score)) =
+                            detect_group_state(io, cfg, matcher, telemetry)
+                        {
+                            if cur == want_state {
+                                eprintln!(
+                                    "[cpit-hud] synced to '{want_state}' ({score:.2}) after {} cycle(s) ({} ms)",
+                                    attempt + 1,
+                                    elapsed.as_millis()
+                                );
+                                return true;
+                            }
+                        }
+                    }
+                } else {
+                    // Wait for the tap duration PLUS post-release HUD render settle time
+                    // so the next capture never reads the pre-switch frame and double-flips.
+                    io.sleep(total_wait);
+                }
             }
             None => {
                 eprintln!("[cpit-hud] HUD state unrecognized (menu/hidden?), skipping cycle");
@@ -3059,5 +3088,40 @@ mod tests {
             Some(&store_full),
             false
         ));
+    }
+
+    #[test]
+    fn failed_state_sync_never_holds_deploy_key() {
+        let (mut cfg, matcher) = test_cfg_and_matcher(30_000);
+        cfg.state_field = Some("cmCat".into());
+        cfg.state_values.insert("state_a".into(), "1".into());
+        cfg.state_values.insert("state_b".into(), "2".into());
+
+        // Telemetry stays stuck on state_a ("1") even after tapping KEY_V.
+        let stuck_store =
+            TelemetryStore::from_value_for_test(serde_json::json!({ "cmCat": 1 }), None, 1000);
+        let io = MockIo::new(true, true);
+        let mut deploy_held_by = None;
+        let mut pending = None;
+        let mut rec_state = ReconcileState::default();
+
+        handle_state_sync_msg(
+            &io,
+            &cfg,
+            &matcher,
+            Some(&stuck_store),
+            StateSyncMsg::Signal {
+                name: "sig_b".into(),
+                active: true,
+            },
+            &mut deploy_held_by,
+            &mut pending,
+            &mut rec_state,
+            false,
+        );
+
+        // Must NOT hold deploy_key when want_state ("state_b") was never confirmed.
+        assert!(io.holds.borrow().is_empty());
+        assert!(deploy_held_by.is_none());
     }
 }
