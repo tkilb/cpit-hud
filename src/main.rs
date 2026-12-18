@@ -269,6 +269,25 @@ fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
         }
 
         let default_mask = group.mask.unwrap_or(cfg.mask);
+        if let Some(ref rec) = group.reconcile {
+            if let Some(guard_region) = rec.hud_present_region {
+                let guard_region = guard_region.offset(ox, oy);
+                let mask_cfg = rec.hud_present_mask.unwrap_or(default_mask);
+                let t0 = Instant::now();
+                let img = capture_region(guard_region)?;
+                let cap_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let fill = BinaryMask::from_ppm(&img, &mask_cfg).fill_ratio();
+                let present = fill >= rec.hud_min_fill_ratio;
+                println!(
+                    "[reconcile_guard:{group_name}] Capture: {:.2} ms | Region: {} | fill = {:.3} (min {:.2}) -> {}",
+                    cap_ms,
+                    guard_region.grim_geometry(),
+                    fill,
+                    rec.hud_min_fill_ratio,
+                    if present { "HUD PRESENT" } else { "HUD HIDDEN" }
+                );
+            }
+        }
         for (sig_name, rule) in &group.signals {
             let Some(ref ret) = rule.return_to else {
                 continue;
@@ -1670,6 +1689,12 @@ fn spawn_state_sync_actor(
     }
 }
 
+#[derive(Default)]
+struct ReconcileState {
+    desired_state: Option<String>,
+    cooldown_until: Option<Instant>,
+}
+
 fn run_state_sync_actor<I: StateSyncIo>(
     io: &I,
     cfg: &StateSyncGroupConfig,
@@ -1679,19 +1704,16 @@ fn run_state_sync_actor<I: StateSyncIo>(
 ) {
     let mut deploy_held_by: Option<String> = None;
     let mut pending_return: Option<PendingReturn> = None;
+    let mut reconcile_state = ReconcileState::default();
 
     loop {
         // Always drain any already-queued message before sleeping or polling so fresh
-        // user input preempts any pending return-to-state action.
+        // user input preempts any pending return-to-state or reconcile action.
         let next_msg = match rx.try_recv() {
             Ok(msg) => Some(msg),
             Err(mpsc::TryRecvError::Disconnected) => break,
-            Err(mpsc::TryRecvError::Empty) => match pending_return.as_ref() {
-                None => match rx.recv() {
-                    Ok(msg) => Some(msg),
-                    Err(_) => break,
-                },
-                Some(pr) => {
+            Err(mpsc::TryRecvError::Empty) => {
+                if let Some(pr) = pending_return.as_ref() {
                     let max_wait = Duration::from_millis(pr.rule.max_wait_ms);
                     let elapsed = pr.started_at.elapsed();
                     if elapsed >= max_wait {
@@ -1708,8 +1730,23 @@ fn run_state_sync_actor<I: StateSyncIo>(
                         Err(RecvTimeoutError::Timeout) => None,
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
+                } else if let (Some(rec), true) = (
+                    cfg.reconcile.as_ref(),
+                    reconcile_state.desired_state.is_some() && deploy_held_by.is_none(),
+                ) {
+                    let wait = Duration::from_millis(rec.poll_ms);
+                    match rx.recv_timeout(wait) {
+                        Ok(msg) => Some(msg),
+                        Err(RecvTimeoutError::Timeout) => None,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(msg) => Some(msg),
+                        Err(_) => break,
+                    }
                 }
-            },
+            }
         };
 
         if let Some(msg) = next_msg {
@@ -1720,6 +1757,7 @@ fn run_state_sync_actor<I: StateSyncIo>(
                 msg,
                 &mut deploy_held_by,
                 &mut pending_return,
+                &mut reconcile_state,
                 verbose,
             ) {
                 break;
@@ -1727,14 +1765,28 @@ fn run_state_sync_actor<I: StateSyncIo>(
             continue;
         }
 
-        // Poll tick for an active `pending_return`.
-        if step_pending_return(
+        // Poll tick for an active `pending_return` or slow `reconcile`.
+        if pending_return.is_some() {
+            if step_pending_return(
+                io,
+                cfg,
+                matcher,
+                rx,
+                &mut deploy_held_by,
+                &mut pending_return,
+                &mut reconcile_state,
+                verbose,
+            ) {
+                break;
+            }
+        } else if step_reconcile(
             io,
             cfg,
             matcher,
             rx,
             &mut deploy_held_by,
             &mut pending_return,
+            &mut reconcile_state,
             verbose,
         ) {
             break;
@@ -1745,6 +1797,7 @@ fn run_state_sync_actor<I: StateSyncIo>(
 }
 
 /// Processes a single incoming message on the state-sync actor. Returns `true` on `Shutdown`.
+#[allow(clippy::too_many_arguments)]
 fn handle_state_sync_msg<I: StateSyncIo>(
     io: &I,
     cfg: &StateSyncGroupConfig,
@@ -1752,12 +1805,15 @@ fn handle_state_sync_msg<I: StateSyncIo>(
     msg: StateSyncMsg,
     deploy_held_by: &mut Option<String>,
     pending_return: &mut Option<PendingReturn>,
+    reconcile_state: &mut ReconcileState,
     verbose: bool,
 ) -> bool {
     match msg {
         StateSyncMsg::Shutdown => return true,
         StateSyncMsg::ProfileMismatch => {
             *pending_return = None;
+            reconcile_state.desired_state = None;
+            reconcile_state.cooldown_until = None;
             release_deploy(io, cfg, deploy_held_by);
         }
         StateSyncMsg::Signal { name, active } => {
@@ -1772,6 +1828,11 @@ fn handle_state_sync_msg<I: StateSyncIo>(
                             prev.rule.state
                         );
                     }
+                }
+                reconcile_state.desired_state = Some(rule.want_state.clone());
+                if let Some(ref rec) = cfg.reconcile {
+                    reconcile_state.cooldown_until =
+                        Some(Instant::now() + Duration::from_millis(rec.cooldown_ms));
                 }
                 ensure_hud_state(io, cfg, matcher, &rule.want_state);
                 if rule.deploy_on_hold {
@@ -1825,6 +1886,7 @@ fn release_deploy<I: StateSyncIo>(
 
 /// Advances an active `pending_return` by one poll tick. Returns `true` if a `Shutdown`
 /// message was drained from `rx` during the tick.
+#[allow(clippy::too_many_arguments)]
 fn step_pending_return<I: StateSyncIo>(
     io: &I,
     cfg: &StateSyncGroupConfig,
@@ -1832,6 +1894,7 @@ fn step_pending_return<I: StateSyncIo>(
     rx: &Receiver<StateSyncMsg>,
     deploy_held_by: &mut Option<String>,
     pending_return: &mut Option<PendingReturn>,
+    reconcile_state: &mut ReconcileState,
     verbose: bool,
 ) -> bool {
     let Some(pr) = pending_return.as_mut() else {
@@ -1883,6 +1946,7 @@ fn step_pending_return<I: StateSyncIo>(
                     msg,
                     deploy_held_by,
                     pending_return,
+                    reconcile_state,
                     verbose,
                 );
             }
@@ -1947,6 +2011,7 @@ fn step_pending_return<I: StateSyncIo>(
                             msg,
                             deploy_held_by,
                             pending_return,
+                            reconcile_state,
                             verbose,
                         );
                     }
@@ -1969,6 +2034,106 @@ fn step_pending_return<I: StateSyncIo>(
                     }
                     pr.phase = ReturnPhase::Confirming { confirmed: 0 };
                 }
+            }
+        }
+    }
+    false
+}
+
+/// Runs one slow background reconciliation tick if configured and outside cooldown.
+/// Returns `true` if a `Shutdown` message was drained from `rx`.
+#[allow(clippy::too_many_arguments)]
+fn step_reconcile<I: StateSyncIo>(
+    io: &I,
+    cfg: &StateSyncGroupConfig,
+    matcher: &TemplateMatcher,
+    rx: &Receiver<StateSyncMsg>,
+    deploy_held_by: &mut Option<String>,
+    pending_return: &mut Option<PendingReturn>,
+    reconcile_state: &mut ReconcileState,
+    verbose: bool,
+) -> bool {
+    let (Some(rec), Some(desired)) = (
+        cfg.reconcile.as_ref(),
+        reconcile_state.desired_state.clone(),
+    ) else {
+        return false;
+    };
+    if cfg.cycle_key.is_empty() {
+        return false;
+    }
+    let now = Instant::now();
+    if reconcile_state
+        .cooldown_until
+        .is_some_and(|until| now < until)
+    {
+        return false;
+    }
+
+    let (ox, oy) = io.resolve_origin();
+    if let Some(guard_region) = rec.hud_present_region {
+        let img = match io.capture(guard_region.offset(ox, oy)) {
+            Ok(i) => i,
+            Err(e) => {
+                if verbose {
+                    eprintln!("[cpit-hud] reconcile guard capture failed: {e}");
+                }
+                return false;
+            }
+        };
+        let mask_cfg = rec.hud_present_mask.or(cfg.mask).unwrap_or_default();
+        let fill = BinaryMask::from_ppm(&img, &mask_cfg).fill_ratio();
+        if fill < rec.hud_min_fill_ratio {
+            if verbose {
+                eprintln!(
+                    "[cpit-hud] reconcile skipped: HUD hidden (guard fill={fill:.3} < {:.2})",
+                    rec.hud_min_fill_ratio
+                );
+            }
+            return false;
+        }
+    }
+
+    // Preempt if a fresh signal arrived while checking the guard.
+    if let Ok(msg) = rx.try_recv() {
+        return handle_state_sync_msg(
+            io,
+            cfg,
+            matcher,
+            msg,
+            deploy_held_by,
+            pending_return,
+            reconcile_state,
+            verbose,
+        );
+    }
+
+    let region = expand_region(
+        cfg.region.offset(ox, oy),
+        cfg.search_x_margin,
+        cfg.search_y_margin,
+    );
+    let img = match io.capture(region) {
+        Ok(i) => i,
+        Err(e) => {
+            if verbose {
+                eprintln!("[cpit-hud] reconcile capture failed: {e}");
+            }
+            return false;
+        }
+    };
+    if let Some((current, score)) = classify_with_absent(matcher, &img, cfg.absent_state.as_deref())
+    {
+        if current != desired {
+            eprintln!(
+                "[cpit-hud] reconcile: HUD is '{current}' ({score:.2}), switch wants '{desired}' -> tapping {}",
+                cfg.cycle_key
+            );
+            if let Err(e) = io.tap(&cfg.cycle_key, cfg.tap_ms) {
+                eprintln!("[cpit-hud] reconcile tap {} failed: {e}", cfg.cycle_key);
+            } else {
+                reconcile_state.cooldown_until =
+                    Some(Instant::now() + Duration::from_millis(rec.cooldown_ms));
             }
         }
     }
@@ -2225,6 +2390,7 @@ mod tests {
             search_x_margin: 0,
             search_y_margin: 0,
             dilate: 0,
+            reconcile: None,
             signals,
         };
         (cfg, matcher)
@@ -2237,6 +2403,7 @@ mod tests {
         let (_tx, rx) = mpsc::channel();
         let mut deploy_held_by = None;
         let mut pending = None;
+        let mut rec_state = ReconcileState::default();
 
         // Press sig_b -> switches from state_a to state_b and holds deploy.
         handle_state_sync_msg(
@@ -2249,6 +2416,7 @@ mod tests {
             },
             &mut deploy_held_by,
             &mut pending,
+            &mut rec_state,
             false,
         );
         assert!(!*io.state_a_active.borrow());
@@ -2266,6 +2434,7 @@ mod tests {
             },
             &mut deploy_held_by,
             &mut pending,
+            &mut rec_state,
             false,
         );
         assert!(pending.is_some());
@@ -2279,6 +2448,7 @@ mod tests {
             &rx,
             &mut deploy_held_by,
             &mut pending,
+            &mut rec_state,
             false,
         );
         assert_eq!(io.taps.borrow().len(), 1);
@@ -2293,6 +2463,7 @@ mod tests {
             &rx,
             &mut deploy_held_by,
             &mut pending,
+            &mut rec_state,
             false,
         );
         assert!(*io.state_a_active.borrow());
@@ -2310,6 +2481,7 @@ mod tests {
             &rx,
             &mut deploy_held_by,
             &mut pending,
+            &mut rec_state,
             false,
         );
         assert_eq!(
@@ -2325,6 +2497,7 @@ mod tests {
             &rx,
             &mut deploy_held_by,
             &mut pending,
+            &mut rec_state,
             false,
         );
         assert!(pending.is_none());
@@ -2346,6 +2519,7 @@ mod tests {
         }));
 
         let mut deploy_held_by = None;
+        let mut rec_state = ReconcileState::default();
         let mut pending = Some(PendingReturn {
             source_signal: "sig_b".into(),
             rule: cfg.signals["sig_b"].return_to.clone().unwrap(),
@@ -2360,6 +2534,7 @@ mod tests {
             &rx,
             &mut deploy_held_by,
             &mut pending,
+            &mut rec_state,
             false,
         );
 
@@ -2376,6 +2551,7 @@ mod tests {
         let io = MockIo::new(false, false);
         let (_tx, rx) = mpsc::channel();
         let mut deploy_held_by = None;
+        let mut rec_state = ReconcileState::default();
         let mut pending = Some(PendingReturn {
             source_signal: "sig_b".into(),
             rule: cfg.signals["sig_b"].return_to.clone().unwrap(),
@@ -2390,6 +2566,7 @@ mod tests {
             &rx,
             &mut deploy_held_by,
             &mut pending,
+            &mut rec_state,
             false,
         );
         assert!(pending.is_none());
@@ -2477,6 +2654,7 @@ mod tests {
             search_x_margin: 0,
             search_y_margin: 0,
             dilate: 0,
+            reconcile: None,
             signals,
         };
 
@@ -2534,5 +2712,69 @@ mod tests {
         assert!(ensure_hud_state(&io, &group, &matcher, "down"));
         assert_eq!(io.taps.borrow().len(), 2);
         assert!(*io.present.borrow());
+    }
+
+    #[test]
+    fn reconcile_respects_hud_guard_and_cooldown() {
+        let (mut cfg, matcher) = test_cfg_and_matcher(30_000);
+        cfg.reconcile = Some(crate::config::ReconcileConfig {
+            poll_ms: 2000,
+            cooldown_ms: 2500,
+            hud_present_region: Some(READY_REGION),
+            hud_present_mask: None,
+            hud_min_fill_ratio: 0.50,
+        });
+
+        // HUD starts in state_a, switch desires state_b, but HUD guard is dark (menu/map).
+        let io = MockIo::new(true, false);
+        let (_tx, rx) = mpsc::channel();
+        let mut deploy_held_by = None;
+        let mut pending = None;
+        let mut rec_state = ReconcileState {
+            desired_state: Some("state_b".into()),
+            cooldown_until: None,
+        };
+
+        step_reconcile(
+            &io,
+            &cfg,
+            &matcher,
+            &rx,
+            &mut deploy_held_by,
+            &mut pending,
+            &mut rec_state,
+            false,
+        );
+        assert_eq!(io.taps.borrow().len(), 0);
+
+        // HUD becomes visible -> reconcile taps once to sync state_a -> state_b and sets cooldown.
+        *io.bar_ready.borrow_mut() = true;
+        step_reconcile(
+            &io,
+            &cfg,
+            &matcher,
+            &rx,
+            &mut deploy_held_by,
+            &mut pending,
+            &mut rec_state,
+            false,
+        );
+        assert_eq!(io.taps.borrow().len(), 1);
+        assert!(!*io.state_a_active.borrow());
+        assert!(rec_state.cooldown_until.is_some());
+
+        // Even if HUD drifted back during cooldown, reconcile does NOT double-tap.
+        *io.state_a_active.borrow_mut() = true;
+        step_reconcile(
+            &io,
+            &cfg,
+            &matcher,
+            &rx,
+            &mut deploy_held_by,
+            &mut pending,
+            &mut rec_state,
+            false,
+        );
+        assert_eq!(io.taps.borrow().len(), 1);
     }
 }

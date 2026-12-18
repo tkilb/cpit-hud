@@ -219,6 +219,14 @@ const fn default_latch_axis_value() -> f32 {
     -1.0
 }
 
+const fn default_reconcile_cooldown_ms() -> u64 {
+    2_500
+}
+
+const fn default_hud_min_fill_ratio() -> f32 {
+    0.02
+}
+
 /// Optional secondary numeric HUD monitor that latches the controlled axis to a fixed
 /// normalized value (e.g. `-1.0` for 0% idle) once the monitored readout stays `<= threshold`
 /// for `hold_ms` consecutive milliseconds.
@@ -508,6 +516,28 @@ pub struct SignalRule {
     pub return_to: Option<ReturnToConfig>,
 }
 
+/// Optional slow background reconciliation for latching physical switches
+/// (e.g. a 2-position hardware lever synced against an in-game toggle).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReconcileConfig {
+    /// Polling interval in milliseconds (`250..=30000`, e.g. `2000` for 0.5 Hz).
+    pub poll_ms: u64,
+    /// Minimum cooldown in milliseconds after tapping `cycle_key` before reconciling again
+    /// (prevents double-tapping while an in-game animation is in progress; default `2500`).
+    #[serde(default = "default_reconcile_cooldown_ms")]
+    pub cooldown_ms: u64,
+    /// Optional HUD-presence guard region: reconciliation only runs when this region's
+    /// foreground fill ratio is `>= hud_min_fill_ratio` (prevents false triggers in menus/maps).
+    #[serde(default)]
+    pub hud_present_region: Option<Region>,
+    /// Optional color mask override for `hud_present_region` (defaults to group/top-level mask).
+    #[serde(default)]
+    pub hud_present_mask: Option<ColorMaskConfig>,
+    /// Minimum foreground pixel fill ratio (`(0.0, 1.0]`, default `0.02`) in `hud_present_region`.
+    #[serde(default = "default_hud_min_fill_ratio")]
+    pub hud_min_fill_ratio: f32,
+}
+
 /// Configuration for a single named discrete HUD state-sync group (`state_syncs.<name>`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StateSyncGroupConfig {
@@ -552,6 +582,9 @@ pub struct StateSyncGroupConfig {
     /// templates and live masks before IoU scoring (stabilizes thin 1-2px wireframe icons).
     #[serde(default)]
     pub dilate: u32,
+    /// Optional slow background reconciliation to re-sync latching switches after animations or respawns.
+    #[serde(default)]
+    pub reconcile: Option<ReconcileConfig>,
     /// Map of `<cpit_signal_name> -> SignalRule`.
     #[serde(default)]
     pub signals: BTreeMap<String, SignalRule>,
@@ -698,6 +731,20 @@ impl HudConfig {
                     "state_syncs.{group_name}: dilate ({}) must be <= 3",
                     group.dilate
                 ));
+            }
+            if let Some(ref rec) = group.reconcile {
+                if rec.poll_ms < 250 || rec.poll_ms > 30_000 {
+                    return Err(format!(
+                        "state_syncs.{group_name}: reconcile.poll_ms ({}) must be in 250..=30000",
+                        rec.poll_ms
+                    ));
+                }
+                if !(rec.hud_min_fill_ratio > 0.0 && rec.hud_min_fill_ratio <= 1.0) {
+                    return Err(format!(
+                        "state_syncs.{group_name}: reconcile.hud_min_fill_ratio ({}) must be in (0.0, 1.0]",
+                        rec.hud_min_fill_ratio
+                    ));
+                }
             }
             if let Some(ref absent) = group.absent_state {
                 if absent.trim().is_empty() {
@@ -926,6 +973,7 @@ impl HudConfig {
                         search_x_margin: 0,
                         search_y_margin: 0,
                         dilate: 0,
+                        reconcile: None,
                         signals: self.signals.clone(),
                     },
                 ));
