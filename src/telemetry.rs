@@ -45,6 +45,14 @@ pub struct TelemetryStore {
     stale_after: Duration,
 }
 
+/// Result of querying a discrete state string or ratio from live telemetry.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TelemetryScalar<T> {
+    Fresh(Option<T>),
+    Inactive,
+    Unavailable,
+}
+
 impl TelemetryStore {
     #[cfg(test)]
     pub fn from_value_for_test(json: Value, active_field: Option<String>, stale_ms: u64) -> Self {
@@ -89,6 +97,46 @@ impl TelemetryStore {
             rate,
             monitor,
         }
+    }
+
+    /// Reads a dot-path field as a canonical string (numbers, booleans, or strings).
+    pub fn read_string(&self, field: &str) -> TelemetryScalar<String> {
+        let guard = match self.latest.read() {
+            Ok(g) => g,
+            Err(_) => return TelemetryScalar::Unavailable,
+        };
+        let Some(ref frame) = *guard else {
+            return TelemetryScalar::Unavailable;
+        };
+        if frame.received_at.elapsed() > self.stale_after {
+            return TelemetryScalar::Unavailable;
+        }
+        if let Some(ref af) = self.active_field {
+            if lookup_bool(&frame.json, af) == Some(false) {
+                return TelemetryScalar::Inactive;
+            }
+        }
+        TelemetryScalar::Fresh(lookup_scalar_string(&frame.json, field))
+    }
+
+    /// Reads a readiness ratio `value / max` (or raw `value` when `max_field` is `None`).
+    pub fn read_ratio(&self, field: &str, max_field: Option<&str>) -> TelemetryScalar<f32> {
+        let guard = match self.latest.read() {
+            Ok(g) => g,
+            Err(_) => return TelemetryScalar::Unavailable,
+        };
+        let Some(ref frame) = *guard else {
+            return TelemetryScalar::Unavailable;
+        };
+        if frame.received_at.elapsed() > self.stale_after {
+            return TelemetryScalar::Unavailable;
+        }
+        if let Some(ref af) = self.active_field {
+            if lookup_bool(&frame.json, af) == Some(false) {
+                return TelemetryScalar::Inactive;
+            }
+        }
+        TelemetryScalar::Fresh(lookup_ratio(&frame.json, field, max_field))
     }
 }
 
@@ -439,6 +487,32 @@ pub fn lookup_f32(root: &Value, path: &str) -> Option<f32> {
 /// Resolves a dot-separated JSON field as a `bool`.
 pub fn lookup_bool(root: &Value, path: &str) -> Option<bool> {
     lookup_path(root, path)?.as_bool()
+}
+
+/// Resolves a dot-separated JSON scalar (string, integer, float, or bool) as a `String`.
+pub fn lookup_scalar_string(root: &Value, path: &str) -> Option<String> {
+    match lookup_path(root, path)? {
+        Value::String(s) => Some(s.clone()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Resolves `field / max_field` (or raw `field` if `max_field` is `None`) as a finite `f32`.
+pub fn lookup_ratio(root: &Value, field: &str, max_field: Option<&str>) -> Option<f32> {
+    let val = lookup_f32(root, field)?;
+    match max_field {
+        Some(mf) => {
+            let max = lookup_f32(root, mf)?;
+            if max > 0.0 {
+                Some((val / max).clamp(0.0, 1.0))
+            } else {
+                None
+            }
+        }
+        None => Some(val),
+    }
 }
 
 #[cfg(test)]

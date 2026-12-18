@@ -519,6 +519,13 @@ pub struct ReturnToConfig {
     /// When omitted, returns immediately upon signal release.
     #[serde(default)]
     pub ready_region: Option<Region>,
+    /// Optional telemetry JSON dot-path field for readiness value (e.g. `ewKJ`), divided by
+    /// `ready_max_field` (if set) and compared against `min_fill_ratio`. Falls back to `ready_region`.
+    #[serde(default)]
+    pub ready_field: Option<String>,
+    /// Optional telemetry JSON dot-path field for maximum readiness value (e.g. `ewKJMax`).
+    #[serde(default)]
+    pub ready_max_field: Option<String>,
     /// Optional color mask override for `ready_region` (defaults to top-level `mask`).
     #[serde(default)]
     pub ready_mask: Option<ColorMaskConfig>,
@@ -599,6 +606,12 @@ pub struct StateSyncGroupConfig {
     /// Map of `<state_name> -> <path to .ppm template>` (relative paths resolve from config file dir).
     #[serde(default)]
     pub states: BTreeMap<String, PathBuf>,
+    /// Optional telemetry JSON dot-path field identifying the current discrete state (e.g. `cmCat`, `gear`).
+    #[serde(default)]
+    pub state_field: Option<String>,
+    /// Map of `<state_name> -> <expected stringified JSON value>` when `state_field` is used.
+    #[serde(default)]
+    pub state_values: BTreeMap<String, String>,
     /// Optional state name assumed when no template in `states` matches above `min_score`
     /// (e.g. a single HUD indicator that appears when active and disappears when inactive).
     #[serde(default)]
@@ -661,6 +674,12 @@ pub struct HudConfig {
     /// Map of `<state_name> -> <path to .ppm template>` (relative paths resolve from config file dir).
     #[serde(default)]
     pub states: BTreeMap<String, PathBuf>,
+    /// Optional telemetry JSON dot-path field identifying the current discrete state (e.g. `cmCat`).
+    #[serde(default)]
+    pub state_field: Option<String>,
+    /// Map of `<state_name> -> <expected stringified JSON value>` when `state_field` is used.
+    #[serde(default)]
+    pub state_values: BTreeMap<String, String>,
     /// Optional state name assumed when no top-level template matches above `min_score`.
     #[serde(default)]
     pub absent_state: Option<String>,
@@ -725,6 +744,10 @@ impl HudConfig {
             }
         }
 
+        if cfg.state_field.is_some() != !cfg.state_values.is_empty() {
+            return Err("`state_field` and `state_values` must be configured together".into());
+        }
+
         let mut seen_signals: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         for (sig_name, rule) in &cfg.signals {
@@ -734,15 +757,21 @@ impl HudConfig {
                 sig_name,
                 rule,
                 &cfg.states,
+                &cfg.state_values,
                 cfg.absent_state.as_deref(),
                 cfg.deploy_key.as_deref(),
             )?;
         }
 
         for (group_name, group) in &cfg.state_syncs {
-            if group.states.is_empty() {
+            if group.states.is_empty() && group.state_values.is_empty() {
                 return Err(format!(
-                    "state_syncs.{group_name}: must define at least one template in `states`"
+                    "state_syncs.{group_name}: must define at least one template in `states` or mapping in `state_values`"
+                ));
+            }
+            if group.state_field.is_some() != !group.state_values.is_empty() {
+                return Err(format!(
+                    "state_syncs.{group_name}: `state_field` and `state_values` must be configured together"
                 ));
             }
             if group.cycle_key.trim().is_empty() {
@@ -805,6 +834,7 @@ impl HudConfig {
                     sig_name,
                     rule,
                     &group.states,
+                    &group.state_values,
                     group.absent_state.as_deref(),
                     group.deploy_key.as_deref(),
                 )?;
@@ -1020,6 +1050,8 @@ impl HudConfig {
                         switch_wait_ms: self.switch_wait_ms,
                         max_cycles: self.max_cycles,
                         states: self.states.clone(),
+                        state_field: self.state_field.clone(),
+                        state_values: self.state_values.clone(),
                         absent_state: self.absent_state.clone(),
                         search_x_margin: 0,
                         search_y_margin: 0,
@@ -1046,10 +1078,12 @@ fn validate_signal_rule(
     sig_name: &str,
     rule: &SignalRule,
     states: &BTreeMap<String, PathBuf>,
+    state_values: &BTreeMap<String, String>,
     absent_state: Option<&str>,
     deploy_key: Option<&str>,
 ) -> Result<(), String> {
-    let has_state = |s: &str| states.contains_key(s) || absent_state == Some(s);
+    let has_state =
+        |s: &str| states.contains_key(s) || state_values.contains_key(s) || absent_state == Some(s);
     if !has_state(&rule.want_state) {
         return Err(format!(
             "{scope} signal '{sig_name}' references unknown state '{}'",

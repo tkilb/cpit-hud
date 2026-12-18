@@ -27,7 +27,8 @@ use crate::ipc::{
     EXPECTED_PROTOCOL_VERSION,
 };
 use crate::telemetry::{
-    fetch_one_frame, lookup_f32, TelemetryRead, TelemetryStore, TelemetrySubscriber,
+    fetch_one_frame, lookup_f32, lookup_ratio, lookup_scalar_string, TelemetryRead,
+    TelemetryScalar, TelemetryStore, TelemetrySubscriber,
 };
 use crate::vision::{active_window_origin, capture_region, BinaryMask, PpmImage, TemplateMatcher};
 
@@ -235,7 +236,59 @@ fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
         (0, 0)
     };
 
+    let telem_frame = if let Some(ref telem_cfg) = cfg.telemetry {
+        match fetch_one_frame(telem_cfg, Duration::from_millis(1500)) {
+            Ok(v) => {
+                println!(
+                    "[telemetry] Connected to {} (live SSE frame received)",
+                    telem_cfg.url
+                );
+                Some(v)
+            }
+            Err(e) => {
+                println!(
+                    "[telemetry] {} unavailable ({e}); falling back to HUD OCR",
+                    telem_cfg.url
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     for (group_name, group, matcher) in &group_matchers {
+        if let (Some(ref frame), Some(ref sf)) = (&telem_frame, &group.state_field) {
+            let raw = lookup_scalar_string(frame, sf);
+            let matched = raw.as_deref().and_then(|r| {
+                group
+                    .state_values
+                    .iter()
+                    .find(|(_, v)| v.as_str() == r)
+                    .map(|(k, _)| k.as_str())
+            });
+            println!(
+                "[state_sync:{group_name}] [telemetry] {sf}={raw:?} -> {:?}",
+                matched.or(group.absent_state.as_deref())
+            );
+            for (sig_name, rule) in &group.signals {
+                if let Some(ref ret) = rule.return_to {
+                    if let Some(ref rf) = ret.ready_field {
+                        let ratio = lookup_ratio(frame, rf, ret.ready_max_field.as_deref());
+                        let ready = ratio.is_some_and(|r| r >= ret.min_fill_ratio);
+                        println!(
+                            "[return_to:{group_name}:{sig_name} -> {}] [telemetry] {rf}/{:?} = {:?} (min {:.2}) -> {}",
+                            ret.state,
+                            ret.ready_max_field,
+                            ratio,
+                            ret.min_fill_ratio,
+                            if ready { "READY" } else { "NOT READY" }
+                        );
+                    }
+                }
+            }
+            continue;
+        }
         let region = expand_region(
             group.region.offset(ox, oy),
             group.search_x_margin,
@@ -318,27 +371,6 @@ fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
             );
         }
     }
-
-    let telem_frame = if let Some(ref telem_cfg) = cfg.telemetry {
-        match fetch_one_frame(telem_cfg, Duration::from_millis(1500)) {
-            Ok(v) => {
-                println!(
-                    "[telemetry] Connected to {} (live SSE frame received)",
-                    telem_cfg.url
-                );
-                Some(v)
-            }
-            Err(e) => {
-                println!(
-                    "[telemetry] {} unavailable ({e}); falling back to HUD OCR",
-                    telem_cfg.url
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
 
     for (name, hold) in &cfg.axis_holds {
         if let (Some(ref frame), Some(ref vf)) = (&telem_frame, &hold.value_field) {
@@ -1495,6 +1527,12 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
         .connect_watch()
         .map_err(|e| format!("failed to subscribe to cpit watch: {e}"))?;
 
+    let telemetry_sub = cfg
+        .telemetry
+        .clone()
+        .map(|tcfg| TelemetrySubscriber::spawn(tcfg, verbose));
+    let telemetry_store = telemetry_sub.as_ref().map(TelemetrySubscriber::store);
+
     let mut state_sync_actors: Vec<StateSyncActorHandle> = Vec::new();
     let mut signal_to_sync_actor: BTreeMap<String, usize> = BTreeMap::new();
     for (_group_name, group, matcher) in loaded_sync_groups {
@@ -1506,16 +1544,11 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
             socket_path.to_path_buf(),
             group,
             matcher,
+            telemetry_store.clone(),
             cfg.window_relative,
             verbose,
         ));
     }
-
-    let telemetry_sub = cfg
-        .telemetry
-        .clone()
-        .map(|tcfg| TelemetrySubscriber::spawn(tcfg, verbose));
-    let telemetry_store = telemetry_sub.as_ref().map(TelemetrySubscriber::store);
 
     let mut active_holds: BTreeMap<String, RunningAxisHold> = BTreeMap::new();
     let mut step_rates: BTreeMap<String, f32> = BTreeMap::new();
@@ -1794,6 +1827,7 @@ fn spawn_state_sync_actor(
     socket_path: PathBuf,
     group: StateSyncGroupConfig,
     matcher: TemplateMatcher,
+    telemetry: Option<TelemetryStore>,
     window_relative: bool,
     verbose: bool,
 ) -> StateSyncActorHandle {
@@ -1803,7 +1837,7 @@ fn spawn_state_sync_actor(
             client: CpitClient::new(&socket_path),
             window_relative,
         };
-        run_state_sync_actor(&io, &group, &matcher, &rx, verbose);
+        run_state_sync_actor(&io, &group, &matcher, telemetry.as_ref(), &rx, verbose);
     });
     StateSyncActorHandle {
         tx,
@@ -1821,6 +1855,7 @@ fn run_state_sync_actor<I: StateSyncIo>(
     io: &I,
     cfg: &StateSyncGroupConfig,
     matcher: &TemplateMatcher,
+    telemetry: Option<&TelemetryStore>,
     rx: &Receiver<StateSyncMsg>,
     verbose: bool,
 ) {
@@ -1876,6 +1911,7 @@ fn run_state_sync_actor<I: StateSyncIo>(
                 io,
                 cfg,
                 matcher,
+                telemetry,
                 msg,
                 &mut deploy_held_by,
                 &mut pending_return,
@@ -1893,6 +1929,7 @@ fn run_state_sync_actor<I: StateSyncIo>(
                 io,
                 cfg,
                 matcher,
+                telemetry,
                 rx,
                 &mut deploy_held_by,
                 &mut pending_return,
@@ -1905,6 +1942,7 @@ fn run_state_sync_actor<I: StateSyncIo>(
             io,
             cfg,
             matcher,
+            telemetry,
             rx,
             &mut deploy_held_by,
             &mut pending_return,
@@ -1924,6 +1962,7 @@ fn handle_state_sync_msg<I: StateSyncIo>(
     io: &I,
     cfg: &StateSyncGroupConfig,
     matcher: &TemplateMatcher,
+    telemetry: Option<&TelemetryStore>,
     msg: StateSyncMsg,
     deploy_held_by: &mut Option<String>,
     pending_return: &mut Option<PendingReturn>,
@@ -1956,7 +1995,7 @@ fn handle_state_sync_msg<I: StateSyncIo>(
                     reconcile_state.cooldown_until =
                         Some(Instant::now() + Duration::from_millis(rec.cooldown_ms));
                 }
-                ensure_hud_state(io, cfg, matcher, &rule.want_state);
+                ensure_hud_state(io, cfg, matcher, telemetry, &rule.want_state);
                 if rule.deploy_on_hold {
                     if let Some(ref deploy_key) = cfg.deploy_key {
                         if let Err(e) = io.hold(deploy_key, true) {
@@ -2013,6 +2052,7 @@ fn step_pending_return<I: StateSyncIo>(
     io: &I,
     cfg: &StateSyncGroupConfig,
     matcher: &TemplateMatcher,
+    telemetry: Option<&TelemetryStore>,
     rx: &Receiver<StateSyncMsg>,
     deploy_held_by: &mut Option<String>,
     pending_return: &mut Option<PendingReturn>,
@@ -2034,28 +2074,8 @@ fn step_pending_return<I: StateSyncIo>(
 
     match pr.phase {
         ReturnPhase::WaitingReady => {
-            if let Some(ready_region) = pr.rule.ready_region {
-                let (ox, oy) = io.resolve_origin();
-                let img = match io.capture(ready_region.offset(ox, oy)) {
-                    Ok(i) => i,
-                    Err(e) => {
-                        if verbose {
-                            eprintln!("[cpit-hud] return_to ready capture failed: {e}");
-                        }
-                        return false;
-                    }
-                };
-                let mask_cfg = pr.rule.ready_mask.or(cfg.mask).unwrap_or_default();
-                let fill = BinaryMask::from_ppm(&img, &mask_cfg).fill_ratio();
-                if verbose {
-                    eprintln!(
-                        "[cpit-hud] return_to '{}' ready fill={fill:.2} (min {:.2})",
-                        pr.rule.state, pr.rule.min_fill_ratio
-                    );
-                }
-                if fill < pr.rule.min_fill_ratio {
-                    return false;
-                }
+            if !is_return_ready(io, cfg, &pr.rule, telemetry, verbose) {
+                return false;
             }
 
             // Re-check for any incoming signal right before cycling the HUD so a fresh
@@ -2065,6 +2085,7 @@ fn step_pending_return<I: StateSyncIo>(
                     io,
                     cfg,
                     matcher,
+                    telemetry,
                     msg,
                     deploy_held_by,
                     pending_return,
@@ -2075,7 +2096,7 @@ fn step_pending_return<I: StateSyncIo>(
 
             let target_state = pr.rule.state.clone();
             let confirm_checks = pr.rule.confirm_checks;
-            let synced = ensure_hud_state(io, cfg, matcher, &target_state);
+            let synced = ensure_hud_state(io, cfg, matcher, telemetry, &target_state);
             if synced && confirm_checks <= 1 {
                 eprintln!("[cpit-hud] return_to '{target_state}' confirmed (1/1); stopping poll.");
                 *pending_return = None;
@@ -2086,22 +2107,7 @@ fn step_pending_return<I: StateSyncIo>(
             }
         }
         ReturnPhase::Confirming { confirmed } => {
-            let (ox, oy) = io.resolve_origin();
-            let region = expand_region(
-                cfg.region.offset(ox, oy),
-                cfg.search_x_margin,
-                cfg.search_y_margin,
-            );
-            let img = match io.capture(region) {
-                Ok(i) => i,
-                Err(e) => {
-                    if verbose {
-                        eprintln!("[cpit-hud] return_to confirm capture failed: {e}");
-                    }
-                    return false;
-                }
-            };
-            let best = classify_with_absent(matcher, &img, cfg.absent_state.as_deref());
+            let best = detect_group_state(io, cfg, matcher, telemetry);
             match best {
                 Some((ref current, score)) if current == &pr.rule.state => {
                     let next_confirmed = confirmed + 1;
@@ -2130,6 +2136,7 @@ fn step_pending_return<I: StateSyncIo>(
                             io,
                             cfg,
                             matcher,
+                            telemetry,
                             msg,
                             deploy_held_by,
                             pending_return,
@@ -2142,7 +2149,7 @@ fn step_pending_return<I: StateSyncIo>(
                         pr.rule.state
                     );
                     let target_state = pr.rule.state.clone();
-                    let synced = ensure_hud_state(io, cfg, matcher, &target_state);
+                    let synced = ensure_hud_state(io, cfg, matcher, telemetry, &target_state);
                     pr.phase = ReturnPhase::Confirming {
                         confirmed: u32::from(synced),
                     };
@@ -2169,6 +2176,7 @@ fn step_reconcile<I: StateSyncIo>(
     io: &I,
     cfg: &StateSyncGroupConfig,
     matcher: &TemplateMatcher,
+    telemetry: Option<&TelemetryStore>,
     rx: &Receiver<StateSyncMsg>,
     deploy_held_by: &mut Option<String>,
     pending_return: &mut Option<PendingReturn>,
@@ -2222,6 +2230,7 @@ fn step_reconcile<I: StateSyncIo>(
             io,
             cfg,
             matcher,
+            telemetry,
             msg,
             deploy_held_by,
             pending_return,
@@ -2230,22 +2239,7 @@ fn step_reconcile<I: StateSyncIo>(
         );
     }
 
-    let region = expand_region(
-        cfg.region.offset(ox, oy),
-        cfg.search_x_margin,
-        cfg.search_y_margin,
-    );
-    let img = match io.capture(region) {
-        Ok(i) => i,
-        Err(e) => {
-            if verbose {
-                eprintln!("[cpit-hud] reconcile capture failed: {e}");
-            }
-            return false;
-        }
-    };
-    if let Some((current, score)) = classify_with_absent(matcher, &img, cfg.absent_state.as_deref())
-    {
+    if let Some((current, score)) = detect_group_state(io, cfg, matcher, telemetry) {
         if current != desired {
             eprintln!(
                 "[cpit-hud] reconcile: HUD is '{current}' ({score:.2}), switch wants '{desired}' -> tapping {}",
@@ -2291,31 +2285,111 @@ fn classify_with_absent(
     }
 }
 
-fn ensure_hud_state<I: StateSyncIo>(
+/// Checks whether a `return_to` rule's readiness condition is satisfied, preferring
+/// live telemetry (`ready_field` / `ready_max_field`) and falling back to `ready_region` OCR.
+fn is_return_ready<I: StateSyncIo>(
+    io: &I,
+    cfg: &StateSyncGroupConfig,
+    ret: &ReturnToConfig,
+    telemetry: Option<&TelemetryStore>,
+    verbose: bool,
+) -> bool {
+    if let (Some(store), Some(ref rf)) = (telemetry, &ret.ready_field) {
+        match store.read_ratio(rf, ret.ready_max_field.as_deref()) {
+            TelemetryScalar::Fresh(Some(ratio)) => {
+                if verbose {
+                    eprintln!(
+                        "[cpit-hud] return_to '{}' telemetry ready={ratio:.3} (min {:.2})",
+                        ret.state, ret.min_fill_ratio
+                    );
+                }
+                return ratio >= ret.min_fill_ratio;
+            }
+            TelemetryScalar::Fresh(None) | TelemetryScalar::Inactive => return false,
+            TelemetryScalar::Unavailable => {
+                // Fall back to ready_region screen capture.
+            }
+        }
+    }
+    let Some(ready_region) = ret.ready_region else {
+        return true;
+    };
+    let (ox, oy) = io.resolve_origin();
+    let img = match io.capture(ready_region.offset(ox, oy)) {
+        Ok(i) => i,
+        Err(e) => {
+            if verbose {
+                eprintln!("[cpit-hud] return_to ready capture failed: {e}");
+            }
+            return false;
+        }
+    };
+    let mask_cfg = ret.ready_mask.or(cfg.mask).unwrap_or_default();
+    let fill = BinaryMask::from_ppm(&img, &mask_cfg).fill_ratio();
+    if verbose {
+        eprintln!(
+            "[cpit-hud] return_to '{}' ready fill={fill:.2} (min {:.2})",
+            ret.state, ret.min_fill_ratio
+        );
+    }
+    fill >= ret.min_fill_ratio
+}
+
+/// Detects the current discrete state for a `StateSyncGroupConfig`, preferring live
+/// telemetry (`state_field` + `state_values`) and falling back to `grim` template matching.
+fn detect_group_state<I: StateSyncIo>(
     io: &I,
     cfg: &StateSyncGroupConfig,
     matcher: &TemplateMatcher,
-    want_state: &str,
-) -> bool {
-    if cfg.cycle_key.is_empty() {
-        return false;
+    telemetry: Option<&TelemetryStore>,
+) -> Option<(String, f32)> {
+    if let (Some(store), Some(ref field)) = (telemetry, &cfg.state_field) {
+        match store.read_string(field) {
+            TelemetryScalar::Fresh(Some(raw)) => {
+                if let Some((state_name, _)) = cfg
+                    .state_values
+                    .iter()
+                    .find(|(_, expected)| expected.as_str() == raw.as_str())
+                {
+                    return Some((state_name.clone(), 1.0));
+                }
+                return cfg.absent_state.as_deref().map(|s| (s.to_string(), 0.0));
+            }
+            TelemetryScalar::Fresh(None) | TelemetryScalar::Inactive => return None,
+            TelemetryScalar::Unavailable => {
+                // Fall back to screen capture + template matching.
+            }
+        }
     }
-    let cycle_key = cfg.cycle_key.as_str();
     let (ox, oy) = io.resolve_origin();
     let region = expand_region(
         cfg.region.offset(ox, oy),
         cfg.search_x_margin,
         cfg.search_y_margin,
     );
+    let img = match io.capture(region) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("[cpit-hud] capture failed: {e}");
+            return None;
+        }
+    };
+    classify_with_absent(matcher, &img, cfg.absent_state.as_deref())
+}
+
+fn ensure_hud_state<I: StateSyncIo>(
+    io: &I,
+    cfg: &StateSyncGroupConfig,
+    matcher: &TemplateMatcher,
+    telemetry: Option<&TelemetryStore>,
+    want_state: &str,
+) -> bool {
+    if cfg.cycle_key.is_empty() {
+        return false;
+    }
+    let cycle_key = cfg.cycle_key.as_str();
     for attempt in 0..=cfg.max_cycles {
-        let img = match io.capture(region) {
-            Ok(i) => i,
-            Err(e) => {
-                eprintln!("[cpit-hud] capture failed: {e}");
-                return false;
-            }
-        };
-        let best = classify_with_absent(matcher, &img, cfg.absent_state.as_deref());
+        let best = detect_group_state(io, cfg, matcher, telemetry);
         match best {
             Some((ref current, score)) if current == want_state => {
                 if attempt > 0 {
@@ -2489,6 +2563,8 @@ mod tests {
                 return_to: Some(ReturnToConfig {
                     state: "state_a".to_string(),
                     ready_region: Some(READY_REGION),
+                    ready_field: None,
+                    ready_max_field: None,
                     ready_mask: None,
                     min_fill_ratio: 0.70,
                     poll_ms: 50,
@@ -2508,6 +2584,8 @@ mod tests {
             switch_wait_ms: 120,
             max_cycles: 2,
             states: BTreeMap::new(),
+            state_field: None,
+            state_values: BTreeMap::new(),
             absent_state: None,
             search_x_margin: 0,
             search_y_margin: 0,
@@ -2532,6 +2610,7 @@ mod tests {
             &io,
             &cfg,
             &matcher,
+            None,
             StateSyncMsg::Signal {
                 name: "sig_b".into(),
                 active: true,
@@ -2550,6 +2629,7 @@ mod tests {
             &io,
             &cfg,
             &matcher,
+            None,
             StateSyncMsg::Signal {
                 name: "sig_b".into(),
                 active: false,
@@ -2567,6 +2647,7 @@ mod tests {
             &io,
             &cfg,
             &matcher,
+            None,
             &rx,
             &mut deploy_held_by,
             &mut pending,
@@ -2582,6 +2663,7 @@ mod tests {
             &io,
             &cfg,
             &matcher,
+            None,
             &rx,
             &mut deploy_held_by,
             &mut pending,
@@ -2600,6 +2682,7 @@ mod tests {
             &io,
             &cfg,
             &matcher,
+            None,
             &rx,
             &mut deploy_held_by,
             &mut pending,
@@ -2616,6 +2699,7 @@ mod tests {
             &io,
             &cfg,
             &matcher,
+            None,
             &rx,
             &mut deploy_held_by,
             &mut pending,
@@ -2653,6 +2737,7 @@ mod tests {
             &io,
             &cfg,
             &matcher,
+            None,
             &rx,
             &mut deploy_held_by,
             &mut pending,
@@ -2685,6 +2770,7 @@ mod tests {
             &io,
             &cfg,
             &matcher,
+            None,
             &rx,
             &mut deploy_held_by,
             &mut pending,
@@ -2772,6 +2858,8 @@ mod tests {
             switch_wait_ms: 100,
             max_cycles: 1,
             states: BTreeMap::new(),
+            state_field: None,
+            state_values: BTreeMap::new(),
             absent_state: Some("up".to_string()),
             search_x_margin: 0,
             search_y_margin: 0,
@@ -2818,20 +2906,20 @@ mod tests {
         };
 
         // Already down -> requesting down sends NO tap.
-        assert!(ensure_hud_state(&io, &group, &matcher, "down"));
+        assert!(ensure_hud_state(&io, &group, &matcher, None, "down"));
         assert!(io.taps.borrow().is_empty());
 
         // Requesting up -> taps KEY_G once and confirms absent ("up").
-        assert!(ensure_hud_state(&io, &group, &matcher, "up"));
+        assert!(ensure_hud_state(&io, &group, &matcher, None, "up"));
         assert_eq!(*io.taps.borrow(), vec!["key:KEY_G".to_string()]);
         assert!(!*io.present.borrow());
 
         // Already up -> requesting up again sends NO tap.
-        assert!(ensure_hud_state(&io, &group, &matcher, "up"));
+        assert!(ensure_hud_state(&io, &group, &matcher, None, "up"));
         assert_eq!(io.taps.borrow().len(), 1);
 
         // Requesting down -> taps KEY_G once and confirms present ("down").
-        assert!(ensure_hud_state(&io, &group, &matcher, "down"));
+        assert!(ensure_hud_state(&io, &group, &matcher, None, "down"));
         assert_eq!(io.taps.borrow().len(), 2);
         assert!(*io.present.borrow());
     }
@@ -2861,6 +2949,7 @@ mod tests {
             &io,
             &cfg,
             &matcher,
+            None,
             &rx,
             &mut deploy_held_by,
             &mut pending,
@@ -2875,6 +2964,7 @@ mod tests {
             &io,
             &cfg,
             &matcher,
+            None,
             &rx,
             &mut deploy_held_by,
             &mut pending,
@@ -2891,6 +2981,7 @@ mod tests {
             &io,
             &cfg,
             &matcher,
+            None,
             &rx,
             &mut deploy_held_by,
             &mut pending,
@@ -2898,5 +2989,75 @@ mod tests {
             false,
         );
         assert_eq!(io.taps.borrow().len(), 1);
+    }
+
+    #[test]
+    fn state_sync_uses_telemetry_without_screen_capture() {
+        let (mut cfg, matcher) = test_cfg_and_matcher(30_000);
+        cfg.state_field = Some("cmCat".into());
+        cfg.state_values.insert("state_a".into(), "1".into());
+        cfg.state_values.insert("state_b".into(), "2".into());
+        let ret = cfg
+            .signals
+            .get_mut("sig_b")
+            .unwrap()
+            .return_to
+            .as_mut()
+            .unwrap();
+        ret.ready_field = Some("ewKJ".into());
+        ret.ready_max_field = Some("ewKJMax".into());
+        ret.min_fill_ratio = 0.95;
+
+        struct NoCaptureIo;
+        impl StateSyncIo for NoCaptureIo {
+            fn resolve_origin(&self) -> (i32, i32) {
+                (0, 0)
+            }
+            fn capture(&self, _region: Region) -> Result<PpmImage, String> {
+                panic!("screen capture must not be called when telemetry is fresh");
+            }
+            fn tap(&self, _target: &str, _duration_ms: u32) -> Result<(), String> {
+                Ok(())
+            }
+            fn hold(&self, _target: &str, _active: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn sleep(&self, _dur: Duration) {}
+        }
+
+        let store_low = TelemetryStore::from_value_for_test(
+            serde_json::json!({ "cmCat": 2, "ewKJ": 200.0, "ewKJMax": 400.0 }),
+            None,
+            1000,
+        );
+        assert_eq!(
+            detect_group_state(&NoCaptureIo, &cfg, &matcher, Some(&store_low)),
+            Some(("state_b".into(), 1.0))
+        );
+        let ret_cfg = cfg.signals["sig_b"].return_to.as_ref().unwrap();
+        assert!(!is_return_ready(
+            &NoCaptureIo,
+            &cfg,
+            ret_cfg,
+            Some(&store_low),
+            false
+        ));
+
+        let store_full = TelemetryStore::from_value_for_test(
+            serde_json::json!({ "cmCat": 1, "ewKJ": 400.0, "ewKJMax": 400.0 }),
+            None,
+            1000,
+        );
+        assert_eq!(
+            detect_group_state(&NoCaptureIo, &cfg, &matcher, Some(&store_full)),
+            Some(("state_a".into(), 1.0))
+        );
+        assert!(is_return_ready(
+            &NoCaptureIo,
+            &cfg,
+            ret_cfg,
+            Some(&store_full),
+            false
+        ));
     }
 }
