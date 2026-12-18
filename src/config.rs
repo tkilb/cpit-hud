@@ -87,13 +87,28 @@ impl Region {
     }
 }
 
+/// Channel-selection mode for [`ColorMaskConfig`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorMaskMode {
+    /// Green-dominant HUD pixels (`g >= min_green && g >= r + dom && g >= b + dom`).
+    #[default]
+    Green,
+    /// Warm-or-green HUD pixels (green, yellow, orange, red):
+    /// `max(r, g) >= min_green && max(r, g) >= b + dom`.
+    WarmOrGreen,
+}
+
 /// Color thresholding parameters for extracting HUD icons/labels into a binary mask.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColorMaskConfig {
-    /// Minimum green channel intensity (`0..=255`).
+    /// Foreground color selection mode (`green` default, or `warm_or_green`).
+    #[serde(default)]
+    pub mode: ColorMaskMode,
+    /// Minimum channel intensity (`0..=255`).
     #[serde(default = "default_min_green")]
     pub min_green: u8,
-    /// Required green dominance over red and blue (`g >= r + d && g >= b + d`).
+    /// Required dominance over non-matching channels (`g >= r + d && g >= b + d`, or `max(r, g) >= b + d`).
     #[serde(default = "default_green_dominance")]
     pub green_dominance: u8,
 }
@@ -101,6 +116,7 @@ pub struct ColorMaskConfig {
 impl Default for ColorMaskConfig {
     fn default() -> Self {
         Self {
+            mode: ColorMaskMode::Green,
             min_green: default_min_green(),
             green_dominance: default_green_dominance(),
         }
@@ -524,6 +540,10 @@ pub struct StateSyncGroupConfig {
     /// (e.g. a single HUD indicator that appears when active and disappears when inactive).
     #[serde(default)]
     pub absent_state: Option<String>,
+    /// Optional vertical search margin in pixels (`0..=400`, default `0`) for matching
+    /// HUD-projected icons that shift vertically with pitch/FOV/head-bob.
+    #[serde(default)]
+    pub search_y_margin: u32,
     /// Map of `<cpit_signal_name> -> SignalRule`.
     #[serde(default)]
     pub signals: BTreeMap<String, SignalRule>,
@@ -651,6 +671,12 @@ impl HudConfig {
             if group.cycle_key.trim().is_empty() {
                 return Err(format!(
                     "state_syncs.{group_name}: `cycle_key` must not be empty"
+                ));
+            }
+            if group.search_y_margin > 400 {
+                return Err(format!(
+                    "state_syncs.{group_name}: search_y_margin ({}) must be <= 400",
+                    group.search_y_margin
                 ));
             }
             if let Some(ref absent) = group.absent_state {
@@ -877,6 +903,7 @@ impl HudConfig {
                         max_cycles: self.max_cycles,
                         states: self.states.clone(),
                         absent_state: self.absent_state.clone(),
+                        search_y_margin: 0,
                         signals: self.signals.clone(),
                     },
                 ));

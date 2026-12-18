@@ -7,7 +7,7 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
-use crate::config::{ColorMaskConfig, Region};
+use crate::config::{ColorMaskConfig, ColorMaskMode, Region};
 
 /// Uncompressed 8-bit RGB image parsed from binary PPM (`P6`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,13 +149,21 @@ impl BinaryMask {
         let mut active_pixels = 0usize;
 
         for &[r, g, b] in img.rgb.as_chunks::<3>().0 {
-            let is_green = g >= cfg.min_green
-                && g >= r.saturating_add(cfg.green_dominance)
-                && g >= b.saturating_add(cfg.green_dominance);
-            if is_green {
+            let active = match cfg.mode {
+                ColorMaskMode::Green => {
+                    g >= cfg.min_green
+                        && g >= r.saturating_add(cfg.green_dominance)
+                        && g >= b.saturating_add(cfg.green_dominance)
+                }
+                ColorMaskMode::WarmOrGreen => {
+                    let rg = r.max(g);
+                    rg >= cfg.min_green && rg >= b.saturating_add(cfg.green_dominance)
+                }
+            };
+            if active {
                 active_pixels += 1;
             }
-            bits.push(is_green);
+            bits.push(active);
         }
 
         Self {
@@ -166,14 +174,22 @@ impl BinaryMask {
         }
     }
 
-    /// Computes Intersection-over-Union (`0.0..=1.0`) between two identically sized masks.
-    pub fn iou(&self, other: &Self) -> f32 {
-        if self.width != other.width || self.height != other.height {
+    /// Computes IoU between `template` and the sub-window of `self` starting at row `y_offset`.
+    pub fn iou_at_y(&self, template: &Self, y_offset: u32) -> f32 {
+        if self.width != template.width
+            || y_offset
+                .checked_add(template.height)
+                .is_none_or(|end| end > self.height)
+        {
             return 0.0;
         }
+        let w = self.width as usize;
+        let start = (y_offset as usize) * w;
+        let len = (template.height as usize) * w;
+        let window = &self.bits[start..start + len];
         let mut intersection = 0usize;
         let mut union = 0usize;
-        for (&a, &b) in self.bits.iter().zip(other.bits.iter()) {
+        for (&a, &b) in window.iter().zip(template.bits.iter()) {
             if a && b {
                 intersection += 1;
                 union += 1;
@@ -186,6 +202,22 @@ impl BinaryMask {
         } else {
             (intersection as f32) / (union as f32)
         }
+    }
+
+    /// Returns the best IoU of `template` across all valid vertical offsets in `self`.
+    pub fn best_iou_vertical(&self, template: &Self) -> f32 {
+        if self.width != template.width || self.height < template.height {
+            return 0.0;
+        }
+        let max_y = self.height - template.height;
+        let mut best = 0.0f32;
+        for y in 0..=max_y {
+            let score = self.iou_at_y(template, y);
+            if score > best {
+                best = score;
+            }
+        }
+        best
     }
 
     /// Fraction of pixels in this mask that matched the foreground color (`0.0..=1.0`).
@@ -248,12 +280,15 @@ impl TemplateMatcher {
     }
 
     /// Scores `img` against every template and returns the best match above `min_score` plus all scores.
+    ///
+    /// When `img` is taller than a template (e.g. captured with `search_y_margin`), slides the
+    /// template vertically and takes the best IoU across all valid Y offsets.
     pub fn classify(&self, img: &PpmImage) -> Classification {
         let live = BinaryMask::from_ppm(img, &self.mask_cfg);
         let mut scores: Vec<(String, f32)> = self
             .templates
             .iter()
-            .map(|(name, tpl)| (name.clone(), live.iou(tpl)))
+            .map(|(name, tpl)| (name.clone(), live.best_iou_vertical(tpl)))
             .collect();
         scores.sort_by(|a, b| b.1.total_cmp(&a.1));
 
@@ -473,5 +508,80 @@ mod tests {
             rgb: half_rgb,
         };
         assert!((BinaryMask::from_ppm(&half, &mask_cfg).fill_ratio() - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn warm_or_green_mask_matches_green_yellow_orange_red_and_rejects_sky_and_gray() {
+        let cfg = ColorMaskConfig {
+            mode: ColorMaskMode::WarmOrGreen,
+            min_green: 150,
+            green_dominance: 40,
+        };
+        let pixels: [[u8; 3]; 7] = [
+            [80, 230, 100],  // green -> match
+            [240, 230, 50],  // yellow -> match
+            [255, 160, 30],  // orange -> match
+            [240, 50, 50],   // red -> match
+            [140, 145, 148], // gray runway -> reject
+            [100, 130, 190], // blue sky -> reject
+            [240, 240, 245], // white cloud -> reject
+        ];
+        let img = PpmImage {
+            width: 7,
+            height: 1,
+            rgb: pixels.into_iter().flatten().collect(),
+        };
+        let mask = BinaryMask::from_ppm(&img, &cfg);
+        assert_eq!(mask.bits, vec![true, true, true, true, false, false, false]);
+    }
+
+    #[test]
+    fn best_iou_vertical_matches_shifted_template_in_taller_strip() {
+        let cfg = ColorMaskConfig {
+            mode: ColorMaskMode::WarmOrGreen,
+            min_green: 150,
+            green_dominance: 40,
+        };
+        // 4x2 template with a bright yellow icon on row 0..2
+        let mut tpl_rgb = Vec::new();
+        for y in 0..2 {
+            for x in 0..4 {
+                if (x == 1 || x == 2) && y == 0 || (x == 0 || x == 3) && y == 1 {
+                    tpl_rgb.extend_from_slice(&[240, 220, 40]);
+                } else {
+                    tpl_rgb.extend_from_slice(&[100, 100, 100]);
+                }
+            }
+        }
+        let tpl_img = PpmImage {
+            width: 4,
+            height: 2,
+            rgb: tpl_rgb.clone(),
+        };
+
+        // 4x8 search strip with the same icon shifted down by 4 rows (and colored red!).
+        let mut strip_rgb = [100u8, 100, 100].repeat(4 * 4);
+        for &[r, _g, _b] in tpl_rgb.as_chunks::<3>().0 {
+            if r > 200 {
+                strip_rgb.extend_from_slice(&[240, 40, 40]); // red version of same shape
+            } else {
+                strip_rgb.extend_from_slice(&[100, 100, 100]);
+            }
+        }
+        strip_rgb.extend([100u8, 100, 100].repeat(4 * 2));
+        let strip_img = PpmImage {
+            width: 4,
+            height: 8,
+            rgb: strip_rgb,
+        };
+
+        let mut templates = BTreeMap::new();
+        templates.insert(
+            "gear_down".to_string(),
+            BinaryMask::from_ppm(&tpl_img, &cfg),
+        );
+        let matcher = TemplateMatcher::from_templates(cfg, 0.50, templates);
+        let res = matcher.classify(&strip_img);
+        assert_eq!(res.best, Some(("gear_down".to_string(), 1.0)));
     }
 }

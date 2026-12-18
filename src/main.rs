@@ -119,6 +119,7 @@ fn main() -> ExitCode {
             &out_dir,
             &labels,
             ColorMaskConfig {
+                mode: Default::default(),
                 min_green,
                 green_dominance,
             },
@@ -226,7 +227,7 @@ fn cmd_test(config_path: &Path, delay_ms: u64) -> Result<(), String> {
     };
 
     for (group_name, group, matcher) in &group_matchers {
-        let region = group.region.offset(ox, oy);
+        let region = expand_region_y(group.region.offset(ox, oy), group.search_y_margin);
         let t0 = Instant::now();
         let img = capture_region(region)?;
         let capture_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1886,7 +1887,8 @@ fn step_pending_return<I: StateSyncIo>(
         }
         ReturnPhase::Confirming { confirmed } => {
             let (ox, oy) = io.resolve_origin();
-            let img = match io.capture(cfg.region.offset(ox, oy)) {
+            let region = expand_region_y(cfg.region.offset(ox, oy), cfg.search_y_margin);
+            let img = match io.capture(region) {
                 Ok(i) => i,
                 Err(e) => {
                     if verbose {
@@ -1955,6 +1957,21 @@ fn step_pending_return<I: StateSyncIo>(
     false
 }
 
+fn expand_region_y(region: Region, search_y_margin: u32) -> Region {
+    if search_y_margin == 0 {
+        return region;
+    }
+    let margin = search_y_margin as i32;
+    let y = (region.y - margin).max(0);
+    let top_pad = (region.y - y) as u32;
+    Region {
+        x: region.x,
+        y,
+        w: region.w,
+        h: region.h + top_pad + search_y_margin,
+    }
+}
+
 fn classify_with_absent(
     matcher: &TemplateMatcher,
     img: &PpmImage,
@@ -1977,7 +1994,7 @@ fn ensure_hud_state<I: StateSyncIo>(
     }
     let cycle_key = cfg.cycle_key.as_str();
     let (ox, oy) = io.resolve_origin();
-    let region = cfg.region.offset(ox, oy);
+    let region = expand_region_y(cfg.region.offset(ox, oy), cfg.search_y_margin);
     for attempt in 0..=cfg.max_cycles {
         let img = match io.capture(region) {
             Ok(i) => i,
@@ -2180,6 +2197,7 @@ mod tests {
             max_cycles: 2,
             states: BTreeMap::new(),
             absent_state: None,
+            search_y_margin: 0,
             signals,
         };
         (cfg, matcher)
@@ -2429,6 +2447,7 @@ mod tests {
             max_cycles: 1,
             states: BTreeMap::new(),
             absent_state: Some("up".to_string()),
+            search_y_margin: 0,
             signals,
         };
 
