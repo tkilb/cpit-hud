@@ -261,25 +261,33 @@ pub fn fetch_one_frame(cfg: &TelemetryConfig, timeout: Duration) -> Result<Value
     Err("timed out waiting for SSE JSON frame".into())
 }
 
-/// Selects `toggle_body` if telemetry is fresh and `toggle_field == toggle_when_equals`,
-/// otherwise returns `body`.
-pub fn select_http_command_body<'a>(
-    rule: &'a HttpCommandConfig,
+/// Selects `toggle_body`/`toggle_bodies` if telemetry is fresh and `toggle_field == toggle_when_equals`,
+/// otherwise returns `body`/`bodies` in order.
+pub fn select_http_command_bodies(
+    rule: &HttpCommandConfig,
     store: Option<&TelemetryStore>,
-) -> &'a Value {
-    if let (Some(store), Some(ref field), Some(ref expected), Some(ref toggle_body)) = (
-        store,
-        &rule.toggle_field,
-        &rule.toggle_when_equals,
-        &rule.toggle_body,
-    ) {
+) -> Vec<Value> {
+    if let (Some(store), Some(ref field), Some(ref expected)) =
+        (store, &rule.toggle_field, &rule.toggle_when_equals)
+    {
         if let TelemetryScalar::Fresh(Some(raw)) = store.read_string(field) {
             if raw == *expected {
-                return toggle_body;
+                if !rule.toggle_bodies.is_empty() {
+                    return rule.toggle_bodies.clone();
+                }
+                if let Some(ref tb) = rule.toggle_body {
+                    return vec![tb.clone()];
+                }
             }
         }
     }
-    &rule.body
+    if !rule.bodies.is_empty() {
+        rule.bodies.clone()
+    } else if let Some(ref b) = rule.body {
+        vec![b.clone()]
+    } else {
+        Vec::new()
+    }
 }
 
 /// Sends a single local HTTP/1.1 `POST` with a JSON body and verifies a `2xx` status line.
@@ -768,13 +776,21 @@ mod tests {
     }
 
     #[test]
-    fn select_http_command_body_toggles_when_telemetry_matches() {
+    fn select_http_command_bodies_toggles_when_telemetry_matches() {
         let rule = HttpCommandConfig {
             url: "http://127.0.0.1:5005/command".into(),
-            body: serde_json::json!({ "cmd": "combat-mode.set", "group": "aa" }),
+            body: None,
+            bodies: vec![
+                serde_json::json!({ "cmd": "combat-mode.set", "group": "aa" }),
+                serde_json::json!({ "cmd": "tgt.hud", "on": true }),
+            ],
             toggle_field: Some("combatMode".into()),
             toggle_when_equals: Some("aa".into()),
-            toggle_body: Some(serde_json::json!({ "cmd": "combat-mode.set", "group": "all" })),
+            toggle_body: None,
+            toggle_bodies: vec![
+                serde_json::json!({ "cmd": "combat-mode.set", "group": "all" }),
+                serde_json::json!({ "cmd": "tgt.hud", "on": false }),
+            ],
         };
         let store_all = TelemetryStore::from_value_for_test(
             serde_json::json!({ "combatMode": "all" }),
@@ -787,12 +803,12 @@ mod tests {
             1000,
         );
         assert_eq!(
-            select_http_command_body(&rule, Some(&store_all)),
-            &rule.body
+            select_http_command_bodies(&rule, Some(&store_all)),
+            rule.bodies
         );
         assert_eq!(
-            select_http_command_body(&rule, Some(&store_aa)),
-            rule.toggle_body.as_ref().unwrap()
+            select_http_command_bodies(&rule, Some(&store_aa)),
+            rule.toggle_bodies
         );
     }
 }

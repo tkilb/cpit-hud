@@ -28,7 +28,8 @@ use crate::ipc::{
 };
 use crate::telemetry::{
     eval_telemetry_led, fetch_one_frame, lookup_f32, lookup_ratio, lookup_scalar_string, post_json,
-    select_http_command_body, TelemetryRead, TelemetryScalar, TelemetryStore, TelemetrySubscriber,
+    select_http_command_bodies, TelemetryRead, TelemetryScalar, TelemetryStore,
+    TelemetrySubscriber,
 };
 use crate::vision::{active_window_origin, capture_region, BinaryMask, PpmImage, TemplateMatcher};
 
@@ -1640,13 +1641,16 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
         if active {
             if let Some(http_cmd) = cfg.http_commands.get(&name) {
                 let url = http_cmd.url.clone();
-                let body = select_http_command_body(http_cmd, telemetry_store.as_ref()).clone();
+                let bodies = select_http_command_bodies(http_cmd, telemetry_store.as_ref());
                 let sig_label = name.clone();
                 thread::spawn(move || {
-                    if let Err(e) = post_json(&url, &body, Duration::from_secs(1)) {
-                        eprintln!("[cpit-hud] http_command '{sig_label}' failed: {e}");
-                    } else if verbose {
-                        eprintln!("[cpit-hud] http_command '{sig_label}' -> {url} {body}");
+                    for body in bodies {
+                        if let Err(e) = post_json(&url, &body, Duration::from_secs(1)) {
+                            eprintln!("[cpit-hud] http_command '{sig_label}' failed: {e}");
+                            break;
+                        } else if verbose {
+                            eprintln!("[cpit-hud] http_command '{sig_label}' -> {url} {body}");
+                        }
                     }
                 });
             }

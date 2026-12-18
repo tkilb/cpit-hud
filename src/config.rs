@@ -240,16 +240,22 @@ const fn default_led_on() -> u32 {
 pub struct HttpCommandConfig {
     /// Local HTTP endpoint URL (e.g. `http://127.0.0.1:5005/command`).
     pub url: String,
-    /// JSON payload posted on signal rising edge.
-    pub body: serde_json::Value,
+    /// Single JSON payload posted on signal rising edge (mutually exclusive with `bodies`).
+    #[serde(default)]
+    pub body: Option<serde_json::Value>,
+    /// Ordered sequence of JSON payloads posted on signal rising edge (mutually exclusive with `body`).
+    #[serde(default)]
+    pub bodies: Vec<serde_json::Value>,
     /// Optional telemetry dot-path field checked before posting; if its stringified value
-    /// already equals `toggle_when_equals`, posts `toggle_body` instead of `body`.
+    /// already equals `toggle_when_equals`, posts `toggle_body`/`toggle_bodies` instead.
     #[serde(default)]
     pub toggle_field: Option<String>,
     #[serde(default)]
     pub toggle_when_equals: Option<String>,
     #[serde(default)]
     pub toggle_body: Option<serde_json::Value>,
+    #[serde(default)]
+    pub toggle_bodies: Vec<serde_json::Value>,
 }
 
 /// Generic telemetry-driven CPit `sysfs` LED rule (`telemetry_leds:` list).
@@ -924,12 +930,23 @@ impl HudConfig {
                     cmd.url
                 ));
             }
+            if cmd.body.is_some() == !cmd.bodies.is_empty() {
+                return Err(format!(
+                    "http_commands.{sig_name}: specify exactly one of `body` or non-empty `bodies`"
+                ));
+            }
+            if cmd.toggle_body.is_some() && !cmd.toggle_bodies.is_empty() {
+                return Err(format!(
+                    "http_commands.{sig_name}: `toggle_body` and `toggle_bodies` are mutually exclusive"
+                ));
+            }
+            let has_toggle_payload = cmd.toggle_body.is_some() || !cmd.toggle_bodies.is_empty();
             let toggle_count = usize::from(cmd.toggle_field.is_some())
                 + usize::from(cmd.toggle_when_equals.is_some())
-                + usize::from(cmd.toggle_body.is_some());
+                + usize::from(has_toggle_payload);
             if toggle_count != 0 && toggle_count != 3 {
                 return Err(format!(
-                    "http_commands.{sig_name}: toggle_field, toggle_when_equals, and toggle_body must be set together"
+                    "http_commands.{sig_name}: toggle_field, toggle_when_equals, and toggle_body/toggle_bodies must be set together"
                 ));
             }
         }
