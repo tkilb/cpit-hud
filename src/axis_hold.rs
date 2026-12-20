@@ -155,8 +155,12 @@ impl AxisHoldController {
             Some(t) => t,
             None => *self.latched_target.get_or_insert(v),
         };
-        self.level_off_capture =
-            self.cfg.target.is_none() && !self.cfg.direct_rate && self.live_direct_rate.is_none();
+        // Never level-off-capture over an explicit secondary-source target (`switch_source_target`),
+        // otherwise a cold-start single-press monitor hold would latch the current altitude instead.
+        self.level_off_capture = self.cfg.target.is_none()
+            && !self.cfg.direct_rate
+            && self.live_direct_rate.is_none()
+            && !self.bypass_jump_guard;
         self.armed = true;
         self.last_value = Some(v);
         if self.live_direct_rate.is_some_and(|r| r > 0.0) && !self.cfg.direct_rate {
@@ -690,5 +694,23 @@ mod tests {
         let _ = ctrl.step(Some(208.0), Some(0.2), 0.05);
         let _ = ctrl.step(Some(212.0), Some(1.0), 0.05);
         assert!((ctrl.active_target() - 208.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cold_start_monitor_target_is_not_overwritten_by_level_off_capture() {
+        let mut cfg = sample_cfg();
+        cfg.target = None;
+        cfg.arm_min = -5.0;
+        cfg.arm_max = 10_000.0;
+        cfg.disarm_above = None;
+
+        let mut ctrl = AxisHoldController::new(cfg);
+        // Single-press engage straight onto a secondary (radar-alt) source while climbing.
+        ctrl.switch_source_target(40.0);
+        ctrl.try_arm(Some(200.0)).unwrap();
+        let _ = ctrl.step(Some(120.0), Some(6.0), 0.05);
+        assert!((ctrl.active_target() - 40.0).abs() < 1e-4);
+        let _ = ctrl.step(Some(125.0), Some(6.0), 0.05);
+        assert!((ctrl.active_target() - 40.0).abs() < 1e-4);
     }
 }
