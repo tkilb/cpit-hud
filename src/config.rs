@@ -258,6 +258,45 @@ pub struct HttpCommandConfig {
     pub toggle_bodies: Vec<serde_json::Value>,
 }
 
+const fn default_switch_settle_ms() -> u64 {
+    15_000
+}
+
+const fn default_switch_poll_ms() -> u64 {
+    500
+}
+
+const fn default_switch_retry_ms() -> u64 {
+    1_000
+}
+
+/// Keeps a game state field aligned with a physical switch's last-seen position
+/// (`telemetry_switches:`). Each listed CPit signal is the switch position that fires it;
+/// the value is the telemetry `field` value that position expects. The signal's
+/// `http_commands` entry is replayed when the game disagrees with the switch.
+///
+/// Enforcement only runs for `settle_ms` after a new session begins (field first appears,
+/// or `restart_field` goes backwards), so in-game changes made afterwards are never fought.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TelemetrySwitchConfig {
+    /// Telemetry dot-path field to compare (e.g. `radar`).
+    pub field: String,
+    /// `<cpit_signal_name> -> expected stringified field value` (e.g. `radar_on: "true"`).
+    pub signals: BTreeMap<String, String>,
+    /// Optional numeric field that decreasing marks a new session (e.g. mission clock `t`).
+    #[serde(default)]
+    pub restart_field: Option<String>,
+    /// Enforcement window after a new session starts (`1000..=120000`, default `15000`).
+    #[serde(default = "default_switch_settle_ms")]
+    pub settle_ms: u64,
+    /// Telemetry poll interval (`100..=5000`, default `500`).
+    #[serde(default = "default_switch_poll_ms")]
+    pub poll_ms: u64,
+    /// Minimum gap between repeated corrective posts (`250..=10000`, default `1000`).
+    #[serde(default = "default_switch_retry_ms")]
+    pub retry_ms: u64,
+}
+
 /// Generic telemetry-driven CPit `sysfs` LED rule (`telemetry_leds:` list).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelemetryLedConfig {
@@ -744,6 +783,9 @@ pub struct HudConfig {
     /// Optional list of telemetry-driven CPit `sysfs` LED rules (driven on SSE value change).
     #[serde(default)]
     pub telemetry_leds: Vec<TelemetryLedConfig>,
+    /// Optional map of `<name> -> TelemetrySwitchConfig` re-syncing game state to physical switches.
+    #[serde(default)]
+    pub telemetry_switches: BTreeMap<String, TelemetrySwitchConfig>,
     /// Optional map of `<cpit_signal_name> -> HttpCommandConfig` for local HTTP JSON commands.
     #[serde(default)]
     pub http_commands: BTreeMap<String, HttpCommandConfig>,
@@ -951,6 +993,40 @@ impl HudConfig {
             if toggle_count != 0 && toggle_count != 3 {
                 return Err(format!(
                     "http_commands.{sig_name}: toggle_field, toggle_when_equals, and toggle_body/toggle_bodies must be set together"
+                ));
+            }
+        }
+
+        for (name, sw) in &cfg.telemetry_switches {
+            if cfg.telemetry.is_none() {
+                return Err(format!("telemetry_switches.{name}: requires a `telemetry:` source"));
+            }
+            if sw.signals.len() < 2 {
+                return Err(format!(
+                    "telemetry_switches.{name}: `signals` needs at least 2 entries"
+                ));
+            }
+            for sig in sw.signals.keys() {
+                match cfg.http_commands.get(sig) {
+                    Some(c) if c.toggle_field.is_none() => {}
+                    Some(_) => {
+                        return Err(format!(
+                            "telemetry_switches.{name}: http_commands.{sig} must not use toggle_field"
+                        ))
+                    }
+                    None => {
+                        return Err(format!(
+                            "telemetry_switches.{name}: signal '{sig}' has no http_commands entry"
+                        ))
+                    }
+                }
+            }
+            if !(1_000..=120_000).contains(&sw.settle_ms)
+                || !(100..=5_000).contains(&sw.poll_ms)
+                || !(250..=10_000).contains(&sw.retry_ms)
+            {
+                return Err(format!(
+                    "telemetry_switches.{name}: settle_ms/poll_ms/retry_ms out of range"
                 ));
             }
         }

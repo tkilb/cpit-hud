@@ -2,6 +2,7 @@ mod axis_hold;
 mod config;
 mod digits;
 mod ipc;
+mod switch_sync;
 mod telemetry;
 mod vision;
 
@@ -1558,6 +1559,28 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
     });
     let telemetry_store = telemetry_sub.as_ref().map(TelemetrySubscriber::store);
 
+    let switch_syncs: Vec<crate::switch_sync::SwitchSyncHandle> = match telemetry_store.as_ref() {
+        Some(store) => cfg
+            .telemetry_switches
+            .iter()
+            .map(|(name, sw)| {
+                let cmds = sw
+                    .signals
+                    .keys()
+                    .filter_map(|s| cfg.http_commands.get(s).map(|c| (s.clone(), c.clone())))
+                    .collect();
+                crate::switch_sync::SwitchSyncHandle::spawn(
+                    name.clone(),
+                    sw.clone(),
+                    cmds,
+                    store.clone(),
+                    verbose,
+                )
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+
     let mut state_sync_actors: Vec<StateSyncActorHandle> = Vec::new();
     let mut signal_to_sync_actor: BTreeMap<String, usize> = BTreeMap::new();
     for (_group_name, group, matcher) in loaded_sync_groups {
@@ -1586,6 +1609,9 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
                 if e.kind() == std::io::ErrorKind::UnexpectedEof
                     || e.kind() == std::io::ErrorKind::ConnectionReset =>
             {
+                for sw in switch_syncs {
+                    sw.shutdown();
+                }
                 for actor in state_sync_actors {
                     actor.shutdown();
                 }
@@ -1599,6 +1625,9 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
                 return Ok(());
             }
             Err(e) => {
+                for sw in switch_syncs {
+                    sw.shutdown();
+                }
                 for actor in state_sync_actors {
                     actor.shutdown();
                 }
@@ -1640,6 +1669,13 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
                 name: name.clone(),
                 active,
             });
+        }
+
+        // 1a. Remember last-seen physical switch position for telemetry_switches.
+        if active {
+            for sw in &switch_syncs {
+                sw.on_signal(&name);
+            }
         }
 
         // 1b. Local HTTP JSON commands (rising edge; dispatched asynchronously so watch never stalls).

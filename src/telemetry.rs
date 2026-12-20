@@ -121,6 +121,17 @@ impl TelemetryStore {
         TelemetryScalar::Fresh(lookup_scalar_string(&frame.json, field))
     }
 
+    /// Reads a dot-path field as `f32` (`Fresh(None)` when absent).
+    pub fn read_number(&self, field: &str) -> TelemetryScalar<f32> {
+        match self.read_string(field) {
+            TelemetryScalar::Fresh(v) => {
+                TelemetryScalar::Fresh(v.and_then(|s| s.parse::<f32>().ok()))
+            }
+            TelemetryScalar::Inactive => TelemetryScalar::Inactive,
+            TelemetryScalar::Unavailable => TelemetryScalar::Unavailable,
+        }
+    }
+
     /// Reads a readiness ratio `value / max` (or raw `value` when `max_field` is `None`).
     pub fn read_ratio(&self, field: &str, max_field: Option<&str>) -> TelemetryScalar<f32> {
         let guard = match self.latest.read() {
