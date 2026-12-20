@@ -417,6 +417,10 @@ pub struct AxisHoldConfig {
     /// Rising edges arm (if off) or update the live target (if on) without ever toggling off; falling edges are ignored.
     #[serde(default)]
     pub mode_signals: BTreeMap<String, ModeTarget>,
+    /// Optional map of `<cpit_signal_name> -> <target>` where a single rising edge directly engages
+    /// a hold on `hold_below.region` at the target value (same as a `double_tap` hit, no tap needed).
+    #[serde(default)]
+    pub monitor_signals: BTreeMap<String, f32>,
     /// Optional stepped rate encoder (`minus_signal` / `plus_signal`) for incremental rate selection.
     #[serde(default)]
     pub rate_steps: Option<RateStepConfig>,
@@ -952,7 +956,11 @@ impl HudConfig {
         }
 
         for (name, hold) in &cfg.axis_holds {
-            if hold.signal.is_none() && hold.mode_signals.is_empty() && hold.rate_steps.is_none() {
+            if hold.signal.is_none()
+                && hold.mode_signals.is_empty()
+                && hold.monitor_signals.is_empty()
+                && hold.rate_steps.is_none()
+            {
                 return Err(format!(
                     "axis_holds.{name}: must specify `signal`, `mode_signals`, or `rate_steps`"
                 ));
@@ -1001,6 +1009,18 @@ impl HudConfig {
                 if hold.hold_below.is_none() {
                     return Err(format!(
                         "axis_holds.{name}: double_tap requires `hold_below` region to be configured"
+                    ));
+                }
+            }
+            for (sig, &target) in &hold.monitor_signals {
+                if !target.is_finite() {
+                    return Err(format!(
+                        "axis_holds.{name}: monitor_signals.{sig} target must be finite"
+                    ));
+                }
+                if hold.hold_below.is_none() {
+                    return Err(format!(
+                        "axis_holds.{name}: monitor_signals requires `hold_below` region to be configured"
                     ));
                 }
             }
@@ -1306,6 +1326,29 @@ signals:
         assert!(load_yaml(&base("      state: state_a\n      poll_ms: 10")).is_err());
         assert!(load_yaml(&base("      state: state_a\n      confirm_checks: 0")).is_err());
         assert!(load_yaml(&base("      state: state_a\n      max_wait_ms: 0")).is_err());
+    }
+
+    #[test]
+    fn validates_monitor_signals() {
+        let base = |extra: &str| {
+            format!(
+                r#"
+axis_holds:
+  h:
+    monitor_signals: {{ hover_40: 40.0 }}
+    axis: joy_axis:ABS_THROTTLE
+    value_region: {{ x: 10, y: 10, w: 100, h: 20 }}
+    glyphs_dir: digits
+    arm_min: -5.0
+    arm_max: 100.0
+{extra}"#
+            )
+        };
+        let hb = "    hold_below:\n      field: agl\n      region: { x: 0, y: 0, w: 50, h: 20 }\n      threshold: 2.0\n      hold_ms: 150\n      latch_axis_value: -1.0\n";
+        let ok = load_yaml(&base(hb)).expect("valid monitor_signals");
+        assert_eq!(ok.axis_holds["h"].monitor_signals["hover_40"], 40.0);
+        // monitor_signals without hold_below is rejected.
+        assert!(load_yaml(&base("")).is_err());
     }
 
     #[test]

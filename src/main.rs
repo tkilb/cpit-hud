@@ -1490,6 +1490,8 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
     let mut signal_to_hold: BTreeMap<String, String> = BTreeMap::new();
     // Map idempotent mode signal -> (controller name, ModeTarget)
     let mut mode_signal_to_hold: BTreeMap<String, (String, ModeTarget)> = BTreeMap::new();
+    // Map direct monitor-target signal -> (controller name, target value)
+    let mut monitor_signal_to_hold: BTreeMap<String, (String, f32)> = BTreeMap::new();
     // Map stepped rate signal -> (controller name, step_up: bool)
     let mut step_signal_to_hold: BTreeMap<String, (String, bool)> = BTreeMap::new();
     // Map alt-target toggle signal -> controller name
@@ -1509,6 +1511,9 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
         }
         for (mode_sig, &target_val) in &hold.mode_signals {
             mode_signal_to_hold.insert(mode_sig.clone(), (name.clone(), target_val));
+        }
+        for (mon_sig, &target_val) in &hold.monitor_signals {
+            monitor_signal_to_hold.insert(mon_sig.clone(), (name.clone(), target_val));
         }
         if let Some(ref rs) = hold.rate_steps {
             step_signal_to_hold.insert(rs.minus_signal.clone(), (name.clone(), false));
@@ -1708,6 +1713,10 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
                     }
                 }
                 dispatch_mode = Some((hold_name.clone(), cmd));
+            } else if let Some((hold_name, target)) = monitor_signal_to_hold.get(&name) {
+                step_rates.insert(hold_name.clone(), 0.0);
+                last_double_tap.remove(hold_name);
+                dispatch_mode = Some((hold_name.clone(), LiveModeCmd::MonitorTarget(*target)));
             } else if let Some((hold_name, step_up)) = step_signal_to_hold.get(&name) {
                 last_double_tap.remove(hold_name);
                 if let Some((hold_cfg, _)) = hold_by_name.get(hold_name) {

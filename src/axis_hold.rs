@@ -331,6 +331,7 @@ mod tests {
             mode_signals: std::collections::BTreeMap::new(),
             rate_steps: None,
             double_tap: None,
+            monitor_signals: std::collections::BTreeMap::new(),
             axis: "joy_axis:ABS_Y".into(),
             invert: false,
             direct_rate: false,
