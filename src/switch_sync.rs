@@ -1,22 +1,23 @@
 //! Re-syncs game state to a physical switch's last-seen position.
 //!
 //! CPit only reports switch *edges*, so a game that resets state at spawn (e.g. radar forced
-//! on) is never corrected when the switch already sits in the opposite position. This tracks
-//! the last signal seen and replays its HTTP command after each new session starts.
+//! on) is never corrected when the switch already sits in the opposite position. After each new
+//! session starts this replays the HTTP command for the switch's position, read from the device
+//! when `physical` is configured and otherwise taken from the last signal seen.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::config::{HttpCommandConfig, TelemetrySwitchConfig};
+use crate::config::{HttpCommandConfig, PhysicalSwitchConfig, TelemetrySwitchConfig};
 use crate::telemetry::{post_json, TelemetryScalar, TelemetryStore};
 
 /// Pure session/enforcement tracker, driven by one telemetry sample per tick.
 #[derive(Debug, Default)]
 pub struct SessionTracker {
     seen_field: bool,
-    last_restart: Option<f32>,
+    last_restart: Option<String>,
     window_until: Option<Instant>,
     last_post: Option<Instant>,
 }
@@ -27,20 +28,20 @@ impl SessionTracker {
         &mut self,
         now: Instant,
         current: Option<&str>,
-        restart: Option<f32>,
+        restart: Option<&str>,
         desired: Option<&str>,
         cfg: &TelemetrySwitchConfig,
     ) -> bool {
         let present = current.is_some();
         let mut new_session = present && !self.seen_field;
-        if let (Some(r), Some(prev)) = (restart, self.last_restart) {
-            if r + 1.0 < prev {
+        if let (Some(r), Some(prev)) = (restart, self.last_restart.as_deref()) {
+            if r != prev {
                 new_session = true;
             }
         }
         self.seen_field = present;
         if restart.is_some() {
-            self.last_restart = restart;
+            self.last_restart = restart.map(str::to_owned);
         }
         if new_session {
             self.window_until = Some(now + Duration::from_millis(cfg.settle_ms));
@@ -69,6 +70,26 @@ pub fn desired_for_signal(cfg: &TelemetrySwitchConfig, signal: &str) -> Option<S
     cfg.signals.get(signal).cloned()
 }
 
+/// The signal for the position currently held, or `None` unless exactly one signal matches.
+fn signal_for_held<'a>(cfg: &'a PhysicalSwitchConfig, held: impl Fn(u16) -> bool) -> Option<&'a str> {
+    let mut found: Option<&str> = None;
+    for (code, signal) in &cfg.keys {
+        if held(*code) {
+            if found.is_some_and(|f| f != signal) {
+                return None;
+            }
+            found = Some(signal);
+        }
+    }
+    found
+}
+
+/// Opens the node on every read so a replugged device is picked up without a restart.
+fn read_physical(cfg: &PhysicalSwitchConfig) -> std::io::Result<Option<&str>> {
+    let keys = evdev::Device::open(&cfg.path)?.get_key_state()?;
+    Ok(signal_for_held(cfg, |code| keys.contains(evdev::KeyCode::new(code))))
+}
+
 pub struct SwitchSyncHandle {
     desired: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
@@ -91,6 +112,7 @@ impl SwitchSyncHandle {
             .name(format!("cpit-hud-switch-{name}"))
             .spawn(move || {
                 let mut tracker = SessionTracker::default();
+                let mut read_failed = false;
                 while !w_stop.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_millis(w_cfg.poll_ms));
                     let current = match store.read_string(&w_cfg.field) {
@@ -98,14 +120,32 @@ impl SwitchSyncHandle {
                         _ => None,
                     };
                     let restart = w_cfg.restart_field.as_deref().and_then(|f| {
-                        match store.read_number(f) {
+                        match store.read_string(f) {
                             TelemetryScalar::Fresh(v) => v,
                             _ => None,
                         }
                     });
-                    let want = w_desired.lock().ok().and_then(|g| g.clone());
-                    if !tracker.tick(Instant::now(), current.as_deref(), restart, want.as_deref(), &w_cfg)
-                    {
+                    let physical = w_cfg.physical.as_ref().and_then(|p| match read_physical(p) {
+                        Ok(sig) => {
+                            read_failed = false;
+                            sig.and_then(|s| desired_for_signal(&w_cfg, s))
+                        }
+                        Err(e) => {
+                            if !read_failed {
+                                eprintln!("[cpit-hud] switch_sync '{name}': cannot read {}: {e}", p.path);
+                                read_failed = true;
+                            }
+                            None
+                        }
+                    });
+                    let want = physical.or_else(|| w_desired.lock().ok().and_then(|g| g.clone()));
+                    if !tracker.tick(
+                        Instant::now(),
+                        current.as_deref(),
+                        restart.as_deref(),
+                        want.as_deref(),
+                        &w_cfg,
+                    ) {
                         continue;
                     }
                     let Some(want) = want else { continue };
@@ -165,7 +205,8 @@ mod tests {
         TelemetrySwitchConfig {
             field: "radar".into(),
             signals: BTreeMap::from([("radar_on".into(), "true".into()), ("radar_off".into(), "false".into())]),
-            restart_field: Some("t".into()),
+            restart_field: Some("playerId".into()),
+            physical: None,
             settle_ms: 10_000,
             poll_ms: 500,
             retry_ms: 1_000,
@@ -178,28 +219,40 @@ mod tests {
         let mut t = SessionTracker::default();
         let t0 = Instant::now();
         assert!(!t.tick(t0, None, None, Some("false"), &c)); // menu
-        assert!(t.tick(t0, Some("true"), Some(1.0), Some("false"), &c)); // spawn: radar forced on
-        assert!(!t.tick(t0 + Duration::from_millis(500), Some("true"), Some(2.0), Some("false"), &c)); // retry gap
-        assert!(t.tick(t0 + Duration::from_millis(1500), Some("true"), Some(3.0), Some("false"), &c));
-        assert!(!t.tick(t0 + Duration::from_secs(3), Some("false"), Some(4.0), Some("false"), &c)); // matched
+        assert!(t.tick(t0, Some("true"), Some("7"), Some("false"), &c)); // spawn: radar forced on
+        assert!(!t.tick(t0 + Duration::from_millis(500), Some("true"), Some("7"), Some("false"), &c)); // retry gap
+        assert!(t.tick(t0 + Duration::from_millis(1500), Some("true"), Some("7"), Some("false"), &c));
+        assert!(!t.tick(t0 + Duration::from_secs(3), Some("false"), Some("7"), Some("false"), &c)); // matched
         // Pilot flips radar in game after window: not fought.
-        assert!(!t.tick(t0 + Duration::from_secs(30), Some("true"), Some(30.0), Some("false"), &c));
+        assert!(!t.tick(t0 + Duration::from_secs(30), Some("true"), Some("7"), Some("false"), &c));
     }
 
     #[test]
-    fn mission_clock_reset_starts_new_window() {
+    fn respawn_starts_new_window() {
         let c = cfg();
         let mut t = SessionTracker::default();
         let t0 = Instant::now();
-        t.tick(t0, Some("false"), Some(500.0), Some("false"), &c);
-        assert!(!t.tick(t0 + Duration::from_secs(60), Some("true"), Some(560.0), Some("false"), &c));
-        assert!(t.tick(t0 + Duration::from_secs(61), Some("true"), Some(0.5), Some("false"), &c));
+        t.tick(t0, Some("false"), Some("7"), Some("false"), &c);
+        assert!(!t.tick(t0 + Duration::from_secs(60), Some("true"), Some("7"), Some("false"), &c));
+        assert!(t.tick(t0 + Duration::from_secs(61), Some("true"), Some("8"), Some("false"), &c));
+    }
+
+    #[test]
+    fn held_key_picks_the_signal() {
+        let p = PhysicalSwitchConfig {
+            path: String::new(),
+            keys: BTreeMap::from([(290, "radar_on".into()), (291, "radar_off".into()), (292, "radar_off".into())]),
+        };
+        assert_eq!(signal_for_held(&p, |c| c == 290), Some("radar_on"));
+        assert_eq!(signal_for_held(&p, |c| c == 292), Some("radar_off"));
+        assert_eq!(signal_for_held(&p, |_| false), None);
+        assert_eq!(signal_for_held(&p, |c| c == 290 || c == 291), None);
     }
 
     #[test]
     fn unknown_switch_position_never_posts() {
         let c = cfg();
         let mut t = SessionTracker::default();
-        assert!(!t.tick(Instant::now(), Some("true"), Some(1.0), None, &c));
+        assert!(!t.tick(Instant::now(), Some("true"), Some("7"), None, &c));
     }
 }

@@ -276,16 +276,20 @@ const fn default_switch_retry_ms() -> u64 {
 /// `http_commands` entry is replayed when the game disagrees with the switch.
 ///
 /// Enforcement only runs for `settle_ms` after a new session begins (field first appears,
-/// or `restart_field` goes backwards), so in-game changes made afterwards are never fought.
+/// or `restart_field` changes), so in-game changes made afterwards are never fought.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TelemetrySwitchConfig {
     /// Telemetry dot-path field to compare (e.g. `radar`).
     pub field: String,
     /// `<cpit_signal_name> -> expected stringified field value` (e.g. `radar_on: "true"`).
     pub signals: BTreeMap<String, String>,
-    /// Optional numeric field that decreasing marks a new session (e.g. mission clock `t`).
+    /// Optional field whose change marks a new session (e.g. `playerId`, new on every spawn).
     #[serde(default)]
     pub restart_field: Option<String>,
+    /// Optional physical switch to read directly. CPit reports only edges, so without this the
+    /// position is unknown until the switch first moves.
+    #[serde(default)]
+    pub physical: Option<PhysicalSwitchConfig>,
     /// Enforcement window after a new session starts (`1000..=120000`, default `15000`).
     #[serde(default = "default_switch_settle_ms")]
     pub settle_ms: u64,
@@ -295,6 +299,16 @@ pub struct TelemetrySwitchConfig {
     /// Minimum gap between repeated corrective posts (`250..=10000`, default `1000`).
     #[serde(default = "default_switch_retry_ms")]
     pub retry_ms: u64,
+}
+
+/// An evdev switch whose held key tells its position. Reading key state works while CPit holds
+/// an exclusive grab on the device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhysicalSwitchConfig {
+    /// Event node, preferably the stable `/dev/input/by-id/...-event-joystick` link.
+    pub path: String,
+    /// `<evdev key code> -> signal name` for each switch position (names from `signals`).
+    pub keys: BTreeMap<u16, String>,
 }
 
 /// Generic telemetry-driven CPit `sysfs` LED rule (`telemetry_leds:` list).
@@ -1019,6 +1033,16 @@ impl HudConfig {
                             "telemetry_switches.{name}: signal '{sig}' has no http_commands entry"
                         ))
                     }
+                }
+            }
+            if let Some(ref phys) = sw.physical {
+                if phys.keys.is_empty() {
+                    return Err(format!("telemetry_switches.{name}: `physical.keys` is empty"));
+                }
+                if let Some(sig) = phys.keys.values().find(|s| !sw.signals.contains_key(*s)) {
+                    return Err(format!(
+                        "telemetry_switches.{name}: physical key signal '{sig}' is not in `signals`"
+                    ));
                 }
             }
             if !(1_000..=120_000).contains(&sw.settle_ms)
