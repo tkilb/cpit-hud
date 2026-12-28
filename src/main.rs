@@ -535,6 +535,7 @@ impl HoldBelowTracker {
             return false;
         }
         let Some(v) = reading.filter(|x| x.is_finite()) else {
+            self.below_since = None;
             return false;
         };
         if v <= self.threshold {
@@ -823,6 +824,34 @@ fn read_hold_regions_tracked(
     eval_at(*tracked_dy)
 }
 
+const MONITOR_DROPOUT_FALLBACK_FRAMES: u32 = 5;
+
+/// Tracks consecutive unreadable monitor frames in `MonitorTarget` mode before falling back
+/// to a safe negative rate, preventing brief dropouts from clearing the jump baseline.
+struct MonitorDropoutDebounce {
+    threshold: u32,
+    consecutive_none: u32,
+}
+
+impl MonitorDropoutDebounce {
+    const fn new(threshold: u32) -> Self {
+        Self {
+            threshold,
+            consecutive_none: 0,
+        }
+    }
+
+    /// Records a missing monitor frame and returns `true` once `threshold` consecutive misses occur.
+    fn on_missing(&mut self) -> bool {
+        self.consecutive_none = self.consecutive_none.saturating_add(1);
+        self.consecutive_none >= self.threshold
+    }
+
+    fn reset(&mut self) {
+        self.consecutive_none = 0;
+    }
+}
+
 /// Computes the additive CPit axis offset needed to hold `target_axis_value` given `base_axis`.
 fn target_axis_offset(target_axis_value: f32, base_axis: f32) -> f32 {
     (target_axis_value - base_axis).clamp(-2.0, 2.0)
@@ -830,7 +859,8 @@ fn target_axis_offset(target_axis_value: f32, base_axis: f32) -> f32 {
 
 /// Holds an optional crash-safety `failsafe_axis_value` (with deadman TTL) and/or watches for
 /// HUD recovery (`watch_recovery`). Returns `true` if `ctrl` successfully re-armed, or `false`
-/// on manual axis breakout (`disarm_axis_delta`), stop signal, or IPC error (caller must zero axis).
+/// on manual axis breakout (`disarm_axis_delta`), mode-signal change, stop signal, or IPC error
+/// (caller must zero axis).
 #[allow(clippy::too_many_arguments)]
 fn run_failsafe_or_standby(
     name: &str,
@@ -840,6 +870,8 @@ fn run_failsafe_or_standby(
     glyphs: &GlyphSet,
     telemetry: Option<&TelemetryStore>,
     worker_stop: &AtomicBool,
+    worker_mode_gen: &AtomicU64,
+    entry_mode_gen: u64,
     armed_base_axis: Option<f32>,
     window_relative: bool,
     live_cmd: LiveModeCmd,
@@ -863,6 +895,13 @@ fn run_failsafe_or_standby(
 
     while !worker_stop.load(Ordering::SeqCst) {
         let loop_start = Instant::now();
+
+        if worker_mode_gen.load(Ordering::SeqCst) != entry_mode_gen {
+            eprintln!(
+                "[cpit-hud] axis_hold '{name}' exited standby/failsafe on mode signal"
+            );
+            return false;
+        }
 
         if cfg.disarm_axis_delta.is_some() || failsafe.is_some() {
             match client.get_axis(&cfg.axis) {
@@ -1063,34 +1102,6 @@ fn spawn_axis_hold_worker(
                     thread::sleep(period);
                 }
                 Err(reason) => {
-                    if let Some(fs_val) = cfg.failsafe_axis_value {
-                        eprintln!(
-                            "[cpit-hud] axis_hold '{name}' initial arm failed (value={init_val:?}: {reason}); holding failsafe {fs_val:+.2} on {}",
-                            cfg.axis
-                        );
-                        let recovered = run_failsafe_or_standby(
-                            &name,
-                            &client,
-                            &cfg,
-                            &mut ctrl,
-                            &glyphs,
-                            telemetry.as_ref(),
-                            &worker_stop,
-                            armed_base_axis,
-                            window_relative,
-                            initial_mode,
-                            use_monitor_source,
-                            period,
-                            cfg.rearm_on_occlusion,
-                            &mut tracked_dy,
-                        );
-                        if recovered {
-                            break;
-                        }
-                        let _ = client.axis_offset(&cfg.axis, 0.0, 0);
-                        eprintln!("[cpit-hud] axis_hold '{name}' disarmed (axis zeroed).");
-                        return;
-                    }
                     eprintln!(
                         "[cpit-hud] axis_hold '{name}' refused to arm (value={init_val:?}): {reason}"
                     );
@@ -1108,6 +1119,7 @@ fn spawn_axis_hold_worker(
         let mut last_tick = Instant::now();
         let mut last_commanded_offset: Option<f32> = None;
         let mut last_mode_gen = worker_mode_gen.load(Ordering::SeqCst);
+        let mut monitor_dropout = MonitorDropoutDebounce::new(MONITOR_DROPOUT_FALLBACK_FRAMES);
         let mut hold_below_tracker = cfg
             .hold_below
             .as_ref()
@@ -1323,6 +1335,7 @@ fn spawn_axis_hold_worker(
 
             let step_value = if use_monitor_source {
                 if hb_monitor_val.is_some() {
+                    monitor_dropout.reset();
                     if ctrl.is_direct_rate() {
                         // Secondary monitor just came into range: switch cleanly back to tracking it.
                         if let LiveModeCmd::MonitorTarget(t) = live_cmd {
@@ -1331,18 +1344,26 @@ fn spawn_axis_hold_worker(
                     }
                     hb_monitor_val
                 } else if value.is_some() {
-                    // Secondary monitor is out of range (e.g. above radar altimeter ceiling),
-                    // while primary HUD is still readable: descend gently at -max_neg_rate
-                    // until the secondary monitor appears.
-                    if !ctrl.is_direct_rate() {
-                        ctrl.clear_jump_baseline();
+                    if monitor_dropout.on_missing() {
+                        // Secondary monitor has been out of range for consecutive frames (e.g.
+                        // above radar altimeter ceiling), while primary HUD is still readable:
+                        // descend gently at -max_neg_rate until the secondary monitor appears.
+                        if !ctrl.is_direct_rate() {
+                            ctrl.clear_jump_baseline();
+                        }
+                        ctrl.set_direct_rate(-cfg.max_neg_rate);
+                        value
+                    } else {
+                        // Hold current control mode/target during brief monitor dropouts without
+                        // clearing the jump baseline or commanding direct descent.
+                        None
                     }
-                    ctrl.set_direct_rate(-cfg.max_neg_rate);
-                    value
                 } else {
+                    monitor_dropout.reset();
                     None
                 }
             } else {
+                monitor_dropout.reset();
                 value
             };
             let outcome = ctrl.step(step_value, direct_rate, dt_s);
@@ -1401,6 +1422,8 @@ fn spawn_axis_hold_worker(
                         &glyphs,
                         telemetry.as_ref(),
                         &worker_stop,
+                        &worker_mode_gen,
+                        last_mode_gen,
                         armed_base_axis,
                         window_relative,
                         live_cmd,
@@ -1412,6 +1435,7 @@ fn spawn_axis_hold_worker(
                     if !recovered {
                         break;
                     }
+                    monitor_dropout.reset();
                     win_origin = resolve_origin(window_relative);
                     last_origin_refresh = Instant::now();
                     last_tick = Instant::now();
@@ -1432,6 +1456,8 @@ fn spawn_axis_hold_worker(
                             &glyphs,
                             telemetry.as_ref(),
                             &worker_stop,
+                            &worker_mode_gen,
+                            last_mode_gen,
                             armed_base_axis,
                             window_relative,
                             live_cmd,
@@ -2917,18 +2943,57 @@ mod tests {
         // Brief climb above 1.0 resets the 3s timer.
         assert!(!tracker.update(Some(1.2), t0 + Duration::from_millis(2_000)));
         assert!(!tracker.update(Some(0.8), t0 + Duration::from_millis(2_500)));
-        // Unreadable frame does not prematurely latch.
+        // Unreadable frame clears the hold timer so recovery requires a fresh 3.0s window.
         assert!(!tracker.update(None, t0 + Duration::from_millis(5_600)));
-        // Still below at +2.9s -> not yet latched.
-        assert!(!tracker.update(Some(0.7), t0 + Duration::from_millis(5_400)));
-        // Reaches full 3.0s at +5.5s -> latches!
-        assert!(tracker.update(Some(0.6), t0 + Duration::from_millis(5_500)));
+        // Recovery starts a fresh 3.0s window at +5.7s.
+        assert!(!tracker.update(Some(0.7), t0 + Duration::from_millis(5_700)));
+        assert!(!tracker.update(Some(0.7), t0 + Duration::from_millis(8_600)));
+        // Reaches full 3.0s at +8.7s -> latches!
+        assert!(tracker.update(Some(0.6), t0 + Duration::from_millis(8_700)));
         assert!(tracker.latched);
         // Subsequent ticks return false (already latched).
-        assert!(!tracker.update(Some(0.6), t0 + Duration::from_millis(6_000)));
+        assert!(!tracker.update(Some(0.6), t0 + Duration::from_millis(9_000)));
         // Explicit reset unlatches cleanly.
         tracker.reset();
         assert!(!tracker.latched);
+    }
+
+    #[test]
+    fn hold_below_tracker_clears_timer_on_none_and_nan() {
+        let mut tracker = HoldBelowTracker::new(1.0, 1_000, None);
+        let t0 = Instant::now();
+
+        // Start low timer at t0, then lose reading via None.
+        assert!(!tracker.update(Some(0.5), t0));
+        assert!(!tracker.update(None, t0 + Duration::from_millis(900)));
+        assert!(tracker.below_since.is_none());
+        // Recovery must wait a fresh 1000ms instead of latching immediately.
+        assert!(!tracker.update(Some(0.5), t0 + Duration::from_millis(1_000)));
+        assert!(!tracker.update(Some(0.5), t0 + Duration::from_millis(1_999)));
+        // Non-finite reading (NaN) also clears below_since.
+        assert!(!tracker.update(Some(f32::NAN), t0 + Duration::from_millis(2_000)));
+        assert!(tracker.below_since.is_none());
+        assert!(!tracker.update(Some(0.5), t0 + Duration::from_millis(2_100)));
+        assert!(!tracker.update(Some(0.5), t0 + Duration::from_millis(3_099)));
+        assert!(tracker.update(Some(0.5), t0 + Duration::from_millis(3_100)));
+        assert!(tracker.latched);
+    }
+
+    #[test]
+    fn monitor_dropout_debounce_requires_consecutive_missing_frames() {
+        let mut debounce = MonitorDropoutDebounce::new(MONITOR_DROPOUT_FALLBACK_FRAMES);
+
+        // Fewer than threshold consecutive None frames must not trigger fallback.
+        for _ in 0..(MONITOR_DROPOUT_FALLBACK_FRAMES - 1) {
+            assert!(!debounce.on_missing());
+        }
+        // A valid reading resets the consecutive miss counter.
+        debounce.reset();
+        for _ in 0..(MONITOR_DROPOUT_FALLBACK_FRAMES - 1) {
+            assert!(!debounce.on_missing());
+        }
+        // Reaching the threshold triggers fallback.
+        assert!(debounce.on_missing());
     }
 
     #[test]
