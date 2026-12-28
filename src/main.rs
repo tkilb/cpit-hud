@@ -1477,6 +1477,10 @@ fn spawn_axis_hold_worker(
         }
 
         let _ = client.axis_offset(&cfg.axis, 0.0, 0);
+        if let (Some(url), Some(scmd)) = (cfg.status_url.as_deref(), cfg.status_cmd.as_deref()) {
+            let body = serde_json::json!({ "cmd": scmd, "group": "" });
+            let _ = telemetry::post_json(url, &body, Duration::from_millis(400));
+        }
         eprintln!("[cpit-hud] axis_hold '{name}' disarmed (axis zeroed).");
     });
 
@@ -1804,6 +1808,25 @@ fn cmd_run(socket_path: &Path, config_path: &Path, verbose: bool) -> Result<(), 
             }
 
             if let Some((hold_name, cmd)) = dispatch_mode {
+                if let Some((hold_cfg, _)) = hold_by_name.get(&hold_name) {
+                    if let (Some(url), Some(scmd)) =
+                        (hold_cfg.status_url.clone(), hold_cfg.status_cmd.clone())
+                    {
+                        let label = match cmd {
+                            LiveModeCmd::Rate(r) => {
+                                let n = r.round() as i32;
+                                if n > 0 { format!("+{n}") } else { format!("{n}") }
+                            }
+                            LiveModeCmd::MonitorTarget(t) => format!("{:.0}m", t),
+                            LiveModeCmd::Latch => "HLD".to_string(),
+                            LiveModeCmd::None => String::new(),
+                        };
+                        std::thread::spawn(move || {
+                            let body = serde_json::json!({ "cmd": scmd, "group": label });
+                            let _ = telemetry::post_json(&url, &body, Duration::from_millis(400));
+                        });
+                    }
+                }
                 let already_running = active_holds
                     .get(&hold_name)
                     .is_some_and(RunningAxisHold::is_alive);

@@ -290,7 +290,7 @@ pub struct TelemetrySwitchConfig {
     /// position is unknown until the switch first moves.
     #[serde(default)]
     pub physical: Option<PhysicalSwitchConfig>,
-    /// Enforcement window after a new session starts (`1000..=120000`, default `15000`).
+    /// Enforcement window after a new session starts (`0` = always reconcile, or `1000..=120000`, default `15000`).
     #[serde(default = "default_switch_settle_ms")]
     pub settle_ms: u64,
     /// Telemetry poll interval (`100..=5000`, default `500`).
@@ -605,6 +605,12 @@ pub struct AxisHoldConfig {
     /// camera pitch, FOV, or head-bob shifts the HUD vertically.
     #[serde(default)]
     pub search_y_margin: u32,
+    /// Optional local HTTP endpoint URL (e.g. `http://127.0.0.1:5005/command`) notified on mode changes.
+    #[serde(default)]
+    pub status_url: Option<String>,
+    /// Optional command name paired with `status_url`; posts `{"cmd": <status_cmd>, "group": <label>}`.
+    #[serde(default)]
+    pub status_cmd: Option<String>,
 }
 
 /// Optional post-release state-return rule on a discrete `SignalRule`.
@@ -1045,7 +1051,7 @@ impl HudConfig {
                     ));
                 }
             }
-            if !(1_000..=120_000).contains(&sw.settle_ms)
+            if (sw.settle_ms != 0 && !(1_000..=120_000).contains(&sw.settle_ms))
                 || !(100..=5_000).contains(&sw.poll_ms)
                 || !(250..=10_000).contains(&sw.retry_ms)
             {

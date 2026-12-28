@@ -47,7 +47,7 @@ impl SessionTracker {
             self.window_until = Some(now + Duration::from_millis(cfg.settle_ms));
             self.last_post = None;
         }
-        let in_window = self.window_until.is_some_and(|u| now < u);
+        let in_window = cfg.settle_ms == 0 || self.window_until.is_some_and(|u| now < u);
         let (Some(cur), Some(want)) = (current, desired) else {
             return false;
         };
@@ -254,5 +254,21 @@ mod tests {
         let c = cfg();
         let mut t = SessionTracker::default();
         assert!(!t.tick(Instant::now(), Some("true"), Some("7"), None, &c));
+    }
+
+    #[test]
+    fn zero_settle_ms_reconciles_continuously() {
+        let mut c = cfg();
+        c.settle_ms = 0;
+        let mut t = SessionTracker::default();
+        let t0 = Instant::now();
+        // On runway at spawn: gear is down, switch is up -> posts.
+        assert!(t.tick(t0, Some("down"), Some("7"), Some("up"), &c));
+        // Respects retry_ms gap.
+        assert!(!t.tick(t0 + Duration::from_millis(500), Some("down"), Some("7"), Some("up"), &c));
+        // Still reconciles minutes later after takeoff.
+        assert!(t.tick(t0 + Duration::from_secs(300), Some("down"), Some("7"), Some("up"), &c));
+        // Stops once matched.
+        assert!(!t.tick(t0 + Duration::from_secs(302), Some("up"), Some("7"), Some("up"), &c));
     }
 }
